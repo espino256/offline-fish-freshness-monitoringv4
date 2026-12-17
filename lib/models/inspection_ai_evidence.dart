@@ -19,6 +19,7 @@ class InspectionAiEvidence {
     'experimentalPrediction': ai.experimentalPrediction,
     'topClass': ai.bestGuess,
     'modelScore': ai.modelScore,
+    'classProbabilities': ai.scores,
     'modelVersion': ai.model.version,
     'modelSha256': ai.model.experimentalInferenceEnabled
         ? ai.model.sha256
@@ -80,6 +81,21 @@ class InspectionAiEvidence {
 
   bool get lowConfidence =>
       !_classes.contains(data['experimentalPrediction']) && prediction != null;
+
+  List<double>? get probabilities {
+    final values = data['classProbabilities'];
+    if (values is! List || values.length != 3) return null;
+    final result = <double>[];
+    for (final value in values) {
+      if (value is! num || !value.isFinite || value < 0 || value > 1) {
+        return null;
+      }
+      result.add(value.toDouble());
+    }
+    if ((result.reduce((a, b) => a + b) - 1).abs() > 1e-5) return null;
+    return List.unmodifiable(result);
+  }
+
   double? get score {
     final value = data['modelScore'];
     return value is num && value.isFinite && value >= 0 && value <= 1

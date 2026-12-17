@@ -1,12 +1,16 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:aqua_sense/models/experimental_ai.dart';
+import 'package:aqua_sense/models/ble_ph_reading.dart';
 import 'package:aqua_sense/models/telemetry.dart';
 import 'package:aqua_sense/models/visual_inspection.dart';
 import 'package:aqua_sense/services/cloud_history_service.dart';
+import 'package:aqua_sense/services/ble_ph_history_store.dart';
 import 'package:aqua_sense/services/workspace_data.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 InspectionDraft _draft() => InspectionDraft(
   fishId: 'FISH001',
@@ -24,12 +28,21 @@ WorkspaceData _data({
 }) => WorkspaceData(
   live: Stream<List<Telemetry>>.value(const []),
   readings: Stream<List<Telemetry>>.value(const []),
+  bleHistoryStore: BlePhHistoryStore(
+    ownerUid: 'workspace-test',
+    databasePath:
+        '${Directory.systemTemp.path}\\workspace_ble_${DateTime.now().microsecondsSinceEpoch}.db',
+    databaseFactory: databaseFactoryFfi,
+  ),
   canWriteCloud: cloud,
   cloudInspectionSaver: saver,
 );
 
 void main() {
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    sqfliteFfiInit();
+    SharedPreferences.setMockInitialValues({});
+  });
 
   test(
     'without cloud permission an inspection is stored on the device',
@@ -87,6 +100,37 @@ void main() {
     await data.deleteLocalPh(outcome.id);
     expect(data.confirmedPh, isEmpty);
   });
+
+  test(
+    'BLE readings remain separate from confirmed fish measurements',
+    () async {
+      final store = BlePhHistoryStore(
+        ownerUid: 'owner-1',
+        databasePath:
+            '${Directory.systemTemp.path}\\workspace_ble_${DateTime.now().microsecondsSinceEpoch}.db',
+        databaseFactory: databaseFactoryFfi,
+      );
+      final data = WorkspaceData(
+        live: Stream<List<Telemetry>>.value(const []),
+        readings: Stream<List<Telemetry>>.value(const []),
+        ownerUid: 'owner-1',
+        bleHistoryStore: store,
+      );
+      addTearDown(data.dispose);
+      final reading = BlePhReading(
+        id: 'beef-1',
+        deviceId: BlePhReading.deviceName,
+        ph: 6.72,
+        receivedAt: DateTime.utc(2026, 12, 17),
+      );
+      expect(await data.recordBlePh(reading), isTrue);
+      expect(await data.recordBlePh(reading), isFalse);
+      expect(data.blePhReadings, hasLength(1));
+      expect(data.confirmedPh, isEmpty);
+      expect(data.inspections, isEmpty);
+      expect(data.localRecordCount, 1);
+    },
+  );
 
   test('clearLocal removes every on-device record', () async {
     final data = _data();

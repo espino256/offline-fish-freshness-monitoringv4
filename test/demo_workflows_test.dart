@@ -92,7 +92,7 @@ void main() {
     )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   });
   testWidgets(
-    'failed Firebase initialization stays at login without a local session',
+    'failed Firebase initialization keeps login and guest access available',
     (tester) async {
       await tester.pumpWidget(
         AquaSenseApp(
@@ -100,33 +100,61 @@ void main() {
               throw StateError('initialization unavailable'),
         ),
       );
-      await tester.pump(const Duration(milliseconds: 2500));
       await tester.pumpAndSettle();
       expect(find.textContaining('initialization unavailable'), findsOneWidget);
       expect(find.byType(LoginScreen), findsOneWidget);
+      expect(find.byKey(const Key('continue-as-guest')), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
       expect(find.text('Explore demo'), findsNothing);
       expect(find.byType(DemoScope), findsNothing);
       expect(find.byType(AppShell), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },
   );
-  testWidgets(
-    'stalled Firebase startup exits splash and never bypasses real authentication',
-    (tester) async {
-      final backend = Completer<void>();
-      await tester.pumpWidget(
-        AquaSenseApp(initializeFirebase: () => backend.future),
-      );
-      await tester.pump(const Duration(milliseconds: 2500));
-      await tester.pumpAndSettle();
-      expect(find.byType(LoginScreen), findsOneWidget);
-      expect(find.textContaining('did not respond in time'), findsOneWidget);
-      expect(find.byType(AppShell), findsNothing);
-      expect(find.textContaining('DEMO MODE'), findsNothing);
-      backend.complete();
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
+  testWidgets('stalled Firebase startup does not delay login or guest entry', (
+    tester,
+  ) async {
+    final backend = Completer<void>();
+    await tester.pumpWidget(
+      AquaSenseApp(initializeFirebase: () => backend.future),
+    );
+    await tester.pump();
+    expect(find.byType(LoginScreen), findsOneWidget);
+    expect(find.byKey(const Key('firebase-initializing')), findsOneWidget);
+    expect(find.byKey(const Key('continue-as-guest')), findsOneWidget);
+    expect(find.textContaining('did not respond in time'), findsNothing);
+    expect(find.byType(AppShell), findsNothing);
+    expect(find.textContaining('DEMO MODE'), findsNothing);
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('did not respond in time'), findsOneWidget);
+    expect(find.text('Retry Firebase'), findsOneWidget);
+    backend.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('did not respond in time'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+  testWidgets('Firebase retry starts another initialization attempt', (
+    tester,
+  ) async {
+    var attempts = 0;
+    await tester.pumpWidget(
+      AquaSenseApp(
+        initializeFirebase: () async {
+          attempts++;
+          if (attempts == 1) throw StateError('temporary startup failure');
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('temporary startup failure'), findsOneWidget);
+    await tester.tap(find.text('Retry Firebase'));
+    await tester.pumpAndSettle();
+    expect(attempts, 2);
+    expect(find.textContaining('temporary startup failure'), findsNothing);
+    expect(find.byType(LoginScreen), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
   testWidgets(
     'email, Google and password reset cannot simulate success without Firebase',
     (tester) async {
@@ -139,19 +167,15 @@ void main() {
         find.widgetWithText(TextFormField, 'Password'),
         'password-123',
       );
-      for (final button in [
-        'Sign in securely',
-        'Forgot password?',
-      ]) {
+      for (final button in ['Sign in securely', 'Forgot password?']) {
         await tapText(tester, button);
-        expect(find.byType(SnackBar), findsOneWidget);
+        expect(find.byType(SnackBar), findsNothing);
         expect(
           tester.widget<Text>(find.byKey(const Key('auth-message'))).data,
           contains('Unable to complete authentication'),
         );
         expect(find.byType(AppShell), findsNothing);
         expect(find.textContaining('reset link was sent'), findsNothing);
-        await tapText(tester, 'Dismiss');
       }
       await tester.pumpWidget(const SizedBox());
     },

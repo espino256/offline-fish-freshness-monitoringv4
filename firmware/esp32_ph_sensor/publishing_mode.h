@@ -12,8 +12,7 @@ class PhPublishingMode {
   void stop() { mode_ = Mode::idle; }
 
   void transportLost() {
-    // Retain armed fish intent, but preserve diagnostics' explicit restart rule.
-    if (diagnostic()) stop();
+    // Transport availability gates writes; it does not change operator intent.
   }
 
   bool startFish(bool verified, bool publish) {
@@ -24,8 +23,7 @@ class PhPublishingMode {
   }
 
   bool enableLive(bool verified) {
-    if (!verified) { stop(); return false; }
-    if (!fish()) return false;
+    if (!verified || !fish()) return false;
     mode_ = Mode::liveFish;
     return true;
   }

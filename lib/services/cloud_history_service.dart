@@ -38,6 +38,8 @@ class InspectionDraft {
     this.measurement,
     this.persistedEvidence,
     this.validationTime,
+    this.localImageId,
+    this.localImagePath,
   });
 
   final String fishId;
@@ -58,6 +60,8 @@ class InspectionDraft {
   final PhMeasurementRecord? measurement;
   final String? persistedEvidence;
   final DateTime? validationTime;
+  final String? localImageId;
+  final String? localImagePath;
   String? get evidenceNotes =>
       persistedEvidence ??
       (experimentalAi == null
@@ -85,6 +89,8 @@ class InspectionDraft {
     'imageBytes': imageBytes == null ? null : base64Encode(imageBytes!),
     'imageSource': imageSource,
     'inspectionId': inspectionId,
+    'localImageId': localImageId,
+    'localImagePath': localImagePath,
     if (measurement != null)
       'measurement': {...measurement!.toJson(), 'local': measurement!.local},
     if (measurements != null)
@@ -127,6 +133,8 @@ class InspectionDraft {
           : base64Decode(row['imageBytes'] as String),
       imageSource: row['imageSource'] as String,
       inspectionId: id ?? row['inspectionId'] as String?,
+      localImageId: row['localImageId'] as String?,
+      localImagePath: row['localImagePath'] as String?,
       onStatus: onStatus,
       measurement: selected is! Map
           ? null
@@ -250,6 +258,34 @@ abstract final class CloudHistoryService {
       _log('INSPECTION_SAVE_COMPLETE', 'failed', 'save did not complete');
       rethrow;
     }
+  }
+
+  static Future<String> confirmedImageObjectPath({
+    required String inspectionId,
+    required String uid,
+  }) async {
+    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+      throw StateError('Sign in with the owning account before reading history.');
+    }
+    final snapshot = await FirebaseDatabase.instance
+        .ref('visual_inspections/$inspectionId')
+        .get()
+        .timeout(const Duration(seconds: 15));
+    final value = snapshot.value;
+    if (value is! Map || value['createdBy'] != uid) {
+      throw StateError('The cloud inspection could not be verified.');
+    }
+    final image = value['imageStorage'];
+    if (image is! Map ||
+        image['provider'] != 'supabase' ||
+        image['objectPath'] is! String) {
+      throw StateError('The cloud image reference is missing.');
+    }
+    final objectPath = image['objectPath'] as String;
+    if (!objectPath.startsWith('$uid/')) {
+      throw StateError('The cloud image is not owned by this account.');
+    }
+    return objectPath;
   }
 
   static Future<String> _saveInspection(

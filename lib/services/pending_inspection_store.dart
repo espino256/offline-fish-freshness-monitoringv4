@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'cloud_history_service.dart';
+import '../models/inspection_ai_evidence.dart';
 
 /// One independently persisted item per owner/ID. No truncation, account
 /// migration or automatic discard. Image bytes stay on this device only.
@@ -77,10 +78,44 @@ class PendingInspectionStore {
     return items;
   }
 
+  Future<void> updateMetadata({
+    required String uid,
+    required String id,
+    required String fishId,
+    required String humanNotes,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = _key(uid, id);
+    final source = prefs.getString(key);
+    if (source == null) {
+      throw StateError('Pending inspection no longer exists.');
+    }
+    final row = Map<String, dynamic>.from(jsonDecode(source) as Map);
+    final draft = Map<String, dynamic>.from(row['draft'] as Map);
+    final evidence = InspectionAiEvidence.mergeHumanNotes(
+      draft['evidence'] as String?,
+      humanNotes,
+    );
+    draft
+      ..['fishId'] = fishId.trim()
+      ..['evidence'] = evidence;
+    row['draft'] = draft;
+    if (!await prefs.setString(key, jsonEncode(row))) {
+      throw StateError('Pending inspection metadata could not be persisted.');
+    }
+  }
+
   Future<void> removeConfirmed(String uid, String id) async {
     final prefs = await SharedPreferences.getInstance();
     if (!await prefs.remove(_key(uid, id))) {
       throw StateError('Cloud save confirmed; local retry cleanup is pending.');
+    }
+  }
+
+  Future<void> remove(String uid, String id) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.remove(_key(uid, id))) {
+      throw StateError('Pending inspection could not be removed.');
     }
   }
 }

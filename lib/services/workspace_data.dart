@@ -1,14 +1,16 @@
 import 'dart:async';
-
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../models/fish_sample.dart';
+import '../models/ble_ph_reading.dart';
 import '../core/config/supabase_config.dart';
 import '../models/inspection_entry.dart';
 import '../models/ph_measurement.dart';
 import '../models/telemetry.dart';
 import '../models/visual_inspection_history.dart';
 import 'cloud_history_service.dart';
+import 'ble_ph_history_store.dart';
 import 'local_history_store.dart';
 import 'ph_measurement_history_service.dart';
 import 'firestore_sync_coordinator.dart';
@@ -16,6 +18,7 @@ import 'firestore_sync_service.dart';
 import 'sensor_monitor.dart';
 import 'pending_inspection_store.dart';
 import 'supabase_storage_service.dart';
+import 'guest_inspection_store.dart';
 
 /// Result of saving a record.
 class SaveOutcome {
@@ -29,6 +32,13 @@ class SaveOutcome {
   /// True when the record reached the cloud, false when stored on-device.
   final bool cloud;
   final String message;
+}
+
+class GuestSyncOutcome {
+  const GuestSyncOutcome({required this.synced, required this.failures});
+
+  final int synced;
+  final List<String> failures;
 }
 
 typedef CloudPhSaver =
@@ -51,6 +61,7 @@ class WorkspaceData extends ChangeNotifier {
     Stream<List<VisualInspectionHistoryRecord>>? visual,
     Stream<List<VisualAnalysisRecord>>? analyses,
     LocalHistoryStore? localStore,
+    BlePhHistoryStore? bleHistoryStore,
     this.cloudInspectionSaver,
     this.cloudPhSaver,
     this.canWriteCloud = false,
@@ -58,9 +69,19 @@ class WorkspaceData extends ChangeNotifier {
     this.sensorMonitor,
     this.monitoringEnabled = true,
     this.ownerUid,
+    this.guestProfileId,
     this.isCurrentOwner,
     PendingInspectionStore? pendingStore,
-  }) : _local = localStore ?? LocalHistoryStore(ownerUid: ownerUid),
+    GuestInspectionStore? guestInspectionStore,
+  }) : _local =
+           localStore ??
+           LocalHistoryStore(ownerUid: ownerUid, localOwnerId: guestProfileId),
+       _bleHistory =
+           bleHistoryStore ??
+           BlePhHistoryStore(ownerUid: ownerUid, localOwnerId: guestProfileId),
+       _guestStore = guestProfileId == null
+           ? null
+           : guestInspectionStore ?? createGuestInspectionStore(),
        _pendingStore = pendingStore ?? PendingInspectionStore(),
        _liveStream = live,
        _readingsStream = readings {
@@ -95,8 +116,11 @@ class WorkspaceData extends ChangeNotifier {
   }
 
   final LocalHistoryStore _local;
+  final BlePhHistoryStore _bleHistory;
+  final GuestInspectionStore? _guestStore;
   final PendingInspectionStore _pendingStore;
   final String? ownerUid;
+  final String? guestProfileId;
   final bool Function()? isCurrentOwner;
   List<PendingInspection> _pending = [];
   final Set<String> _confirmedInspectionIds = {};
@@ -228,6 +252,7 @@ class WorkspaceData extends ChangeNotifier {
   List<VisualAnalysisRecord> _cloudLegacy = const [];
   List<InspectionEntry> _localInspections = const [];
   List<PhMeasurementRecord> _localPh = const [];
+  List<BlePhReading> _blePh = const [];
 
   Object? liveError, readingsError, confirmedError, visualError, analysesError;
   bool liveReady = false, readingsReady = false;
@@ -270,11 +295,17 @@ class WorkspaceData extends ChangeNotifier {
 
   Future<void> _loadLocal() async {
     try {
-      _localInspections = await _local.loadInspections();
+      _localInspections = guestProfileId == null
+          ? await _local.loadInspections()
+          : (await _guestStore!.loadRecords(
+              ownerId: guestProfileId!,
+            )).map((record) => record.entry).toList(growable: false);
       _localPh = await _local.loadMeasurements();
+      _blePh = await _bleHistory.load();
     } on Object {
       _localInspections = const [];
       _localPh = const [];
+      _blePh = const [];
     }
     if (ownerUid != null) {
       try {
@@ -337,8 +368,127 @@ class WorkspaceData extends ChangeNotifier {
       _confirmed ??= [..._cloudPh, ..._localPh]
         ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
 
+  List<BlePhReading> get blePhReadings => _blePh;
+
+  Future<bool> recordBlePh(BlePhReading reading) async {
+    await _localLoad;
+    if (_blePh.any((record) => record.id == reading.id)) return false;
+    final inserted = await _bleHistory.add(reading);
+    if (!inserted) return false;
+    _blePh = [
+      reading,
+      ..._blePh,
+    ].take(BlePhHistoryStore.defaultPageSize).toList();
+    _changed();
+    return true;
+  }
+
+  Future<void> deleteLocalBlePh(String id) async {
+    await _localLoad;
+    await _bleHistory.delete(id);
+    _blePh = [
+      for (final record in _blePh)
+        if (record.id != id) record,
+    ];
+    _changed();
+  }
+
+  Future<GuestImageReference> stageGuestImage(Uint8List bytes) {
+    final ownerId = guestProfileId;
+    if (ownerId == null) {
+      throw StateError('Only a local guest profile can stage guest images.');
+    }
+    return _guestStore!.stageImage(ownerId: ownerId, bytes: bytes);
+  }
+
+  Future<void> discardStagedGuestImage(String imageId) {
+    final ownerId = guestProfileId;
+    if (ownerId == null) {
+      throw StateError('Only a local guest profile can discard staged images.');
+    }
+    return _guestStore!.discardStagedImage(ownerId: ownerId, imageId: imageId);
+  }
+
+  Future<GuestSyncOutcome> syncGuestInspections({
+    required String authenticatedUid,
+    required Future<String> Function(InspectionDraft draft) saveCloud,
+    required Future<String> Function(String inspectionId) readCloudImagePath,
+  }) async {
+    final ownerId = guestProfileId;
+    if (ownerId == null) {
+      throw StateError('Only a local guest profile can be linked.');
+    }
+    final guestStore = _guestStore;
+    if (guestStore == null) {
+      throw StateError('Guest inspection storage is unavailable.');
+    }
+    if (authenticatedUid.trim().isEmpty) {
+      throw ArgumentError.value(authenticatedUid, 'authenticatedUid');
+    }
+    await _localLoad;
+    final records = await guestStore.pendingSyncRecords(ownerId: ownerId);
+    var synced = 0;
+    final failures = <String>[];
+    for (final record in records) {
+      try {
+        await guestStore.markSyncState(
+          ownerId: ownerId,
+          inspectionId: record.entry.id,
+          state: 'uploading',
+        );
+        final bytes = await guestStore.readImage(
+          ownerId: ownerId,
+          imageId: record.imageId,
+        );
+        if (bytes == null) {
+          throw StateError('The private image file is missing.');
+        }
+        final draftData = Map<String, dynamic>.from(record.draftJson)
+          ..['imageBytes'] = base64Encode(bytes)
+          ..['inspectionId'] = record.entry.id;
+        final draft = InspectionDraft.fromPendingJson(
+          draftData,
+          id: record.entry.id,
+        );
+        final cloudId = await saveCloud(draft);
+        if (cloudId != record.entry.id) {
+          throw StateError('Cloud save returned an unexpected inspection ID.');
+        }
+        final objectPath = await readCloudImagePath(cloudId);
+        await guestStore.markSyncState(
+          ownerId: ownerId,
+          inspectionId: record.entry.id,
+          state: 'synced',
+          cloudOwnerUid: authenticatedUid,
+          cloudObjectPath: objectPath,
+        );
+        synced++;
+      } on Object catch (error) {
+        final message = error.toString();
+        await guestStore.markSyncState(
+          ownerId: ownerId,
+          inspectionId: record.entry.id,
+          state: 'failed',
+          error: message,
+        );
+        failures.add('${record.entry.id}: $message');
+      }
+    }
+    _localInspections = (await guestStore.loadRecords(
+      ownerId: ownerId,
+    )).map((record) => record.entry).toList(growable: false);
+    _changed();
+    return GuestSyncOutcome(
+      synced: synced,
+      failures: List.unmodifiable(failures),
+    );
+  }
+
   int get localRecordCount =>
-      _localInspections.length + _localPh.length + _pending.length;
+      _localInspections.length +
+      _localPh.length +
+      _blePh.length +
+      _pending.length;
 
   InspectionEntry _pendingEntry(PendingInspection item) => InspectionEntry(
     id: item.id,
@@ -463,6 +613,9 @@ class WorkspaceData extends ChangeNotifier {
 
   Future<SaveOutcome> _saveInspection(InspectionDraft draft) async {
     await _localLoad;
+    if (guestProfileId != null) {
+      return _saveGuestInspection(draft);
+    }
     if (ownerUid != null && !simulated) {
       if (isCurrentOwner?.call() == false) {
         throw StateError('The account changed. Sign in again.');
@@ -571,6 +724,65 @@ class WorkspaceData extends ChangeNotifier {
       message:
           'Inspection saved on this device. Cloud history needs an '
           'verified human account with completed account setup.',
+    );
+  }
+
+  Future<SaveOutcome> _saveGuestInspection(InspectionDraft draft) async {
+    final ownerId = guestProfileId!;
+    final imageId = draft.localImageId;
+    if (imageId == null || draft.imageBytes == null) {
+      throw StateError('Save the guest image locally before inspection.');
+    }
+    final id =
+        draft.inspectionId ?? 'local-${DateTime.now().microsecondsSinceEpoch}';
+    final existing = _localInspections.where((entry) => entry.id == id);
+    if (existing.isNotEmpty) {
+      return SaveOutcome(
+        id: existing.first.id,
+        cloud: false,
+        message: 'Inspection already saved in this guest profile.',
+      );
+    }
+    final probabilities = draft.experimentalAi?.scores ?? const <double>[];
+    final entry = InspectionEntry(
+      id: id,
+      fishId: draft.fishId.trim(),
+      part: draft.part,
+      result: draft.result,
+      timestamp: DateTime.now().toUtc(),
+      confidence: draft.confidence,
+      ph: draft.ph,
+      model: '${draft.model.version} · ${draft.part.label}',
+      local: true,
+      localImagePath: draft.localImagePath,
+      aiProbabilities: probabilities,
+      meanHue: draft.measurements?.meanHue,
+      width: draft.width,
+      height: draft.height,
+      notes: draft.evidenceNotes,
+      measurementId: draft.measurement?.id,
+      imageSource: draft.imageSource,
+      syncStatus: 'Saved locally — not uploaded',
+    );
+    final draftJson = draft.toPendingJson()
+      ..remove('imageBytes')
+      ..remove('thumb');
+    await _guestStore!.saveInspection(
+      ownerId: ownerId,
+      imageId: imageId,
+      entry: entry,
+      probabilities: probabilities,
+      draftJson: draftJson,
+      thumbnailBytes: draft.thumb,
+    );
+    _localInspections = (await _guestStore.loadRecords(
+      ownerId: ownerId,
+    )).map((record) => record.entry).toList(growable: false);
+    _changed();
+    return SaveOutcome(
+      id: id,
+      cloud: false,
+      message: 'Inspection and original image saved in this guest profile.',
     );
   }
 
@@ -708,11 +920,67 @@ class WorkspaceData extends ChangeNotifier {
 
   Future<void> deleteLocalInspection(String id) async {
     await _localLoad;
-    await _local.deleteInspection(id);
+    if (guestProfileId == null) {
+      if (ownerUid != null && isPendingInspection(id)) {
+        await _pendingStore.remove(ownerUid!, id);
+        _pending = _pending.where((item) => item.id != id).toList();
+      } else {
+        await _local.deleteInspection(id);
+      }
+    } else {
+      await _guestStore!.deleteInspection(
+        ownerId: guestProfileId!,
+        inspectionId: id,
+      );
+    }
     _localInspections = [
       for (final e in _localInspections)
         if (e.id != id) e,
     ];
+    _changed();
+  }
+
+  Future<void> updateLocalInspectionMetadata({
+    required String id,
+    required String fishId,
+    required String humanNotes,
+  }) async {
+    await _localLoad;
+    final cleanFishId = fishId.trim();
+    if (!RegExp(r'^[A-Za-z0-9 _.-]{1,100}$').hasMatch(cleanFishId) ||
+        humanNotes.length > 1000) {
+      throw ArgumentError('Inspection metadata is invalid.');
+    }
+    final entry = inspections.where((item) => item.id == id).firstOrNull;
+    if (entry == null || !entry.local || entry.origin != InspectionOrigin.ai) {
+      throw StateError('Only a local AI inspection can be edited.');
+    }
+    if (guestProfileId != null) {
+      await _guestStore!.updateInspectionMetadata(
+        ownerId: guestProfileId!,
+        inspectionId: id,
+        fishId: cleanFishId,
+        humanNotes: humanNotes,
+      );
+      _localInspections = (await _guestStore.loadRecords(
+        ownerId: guestProfileId!,
+      )).map((record) => record.entry).toList(growable: false);
+    } else if (ownerUid != null && isPendingInspection(id)) {
+      await _pendingStore.updateMetadata(
+        uid: ownerUid!,
+        id: id,
+        fishId: cleanFishId,
+        humanNotes: humanNotes,
+      );
+      _pending = await _pendingStore.load(ownerUid!);
+    } else {
+      await _local.updateInspectionMetadata(
+        id: id,
+        fishId: cleanFishId,
+        humanNotes: humanNotes,
+      );
+      _localInspections = await _local.loadInspections();
+    }
     _changed();
   }
 
@@ -729,8 +997,22 @@ class WorkspaceData extends ChangeNotifier {
   Future<void> clearLocal() async {
     await _localLoad;
     await _local.clearAll();
-    _localInspections = const [];
+    await _bleHistory.clear();
+    final ownerId = guestProfileId;
+    if (ownerId == null) {
+      _localInspections = const [];
+    } else {
+      final guestStore = _guestStore;
+      if (guestStore == null) {
+        throw StateError('Guest inspection storage is unavailable.');
+      }
+      await guestStore.clearSyncedHistory(ownerId: ownerId);
+      _localInspections = (await guestStore.loadRecords(
+        ownerId: ownerId,
+      )).map((record) => record.entry).toList(growable: false);
+    }
     _localPh = const [];
+    _blePh = const [];
     _changed();
   }
 
@@ -745,6 +1027,8 @@ class WorkspaceData extends ChangeNotifier {
     for (final s in _subscriptions) {
       unawaited(s.cancel());
     }
+    if (_guestStore != null) unawaited(_guestStore.close());
+    unawaited(_bleHistory.close());
     super.dispose();
   }
 }

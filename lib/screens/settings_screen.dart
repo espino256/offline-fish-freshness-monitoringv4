@@ -39,12 +39,16 @@ class SettingsScreen extends StatefulWidget {
     required this.onRefresh,
     required this.onRetryCloud,
     required this.role,
+    this.isGuest = false,
+    this.onLinkGuest,
     this.onSignOut,
     this.cameraServiceFactory,
   });
   final WorkspaceData data;
   final VoidCallback onRefresh, onRetryCloud;
   final String role;
+  final bool isGuest;
+  final Future<void> Function()? onLinkGuest;
   final VoidCallback? onSignOut;
   final CameraServiceFactory? cameraServiceFactory;
 
@@ -490,6 +494,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   List<Widget> _account(BuildContext context) {
     final p = context.pal;
+    if (widget.isGuest) {
+      return [
+        ListTile(
+          leading: Icon(Icons.offline_bolt_outlined, color: p.accent),
+          title: const Text('Local guest profile'),
+          subtitle: Text('Profile ${widget.data.guestProfileId}'),
+        ),
+        const ListTile(
+          leading: Icon(Icons.lock_outline_rounded),
+          title: Text('Stored on this device'),
+          subtitle: Text(
+            'AI inspections, images, and BLE readings stay private to this local profile. Sign in and explicitly confirm before linking cloud services.',
+          ),
+        ),
+        if (widget.onLinkGuest != null)
+          AquaButton(
+            label: 'Link to an account / retry sync',
+            icon: Icons.cloud_upload_outlined,
+            kind: AquaButtonKind.tonal,
+            busy: _busy,
+            onPressed: () async {
+              setState(() => _busy = true);
+              try {
+                await widget.onLinkGuest!.call();
+              } finally {
+                if (mounted) setState(() => _busy = false);
+              }
+            },
+          ),
+      ];
+    }
     final user = FirebaseService.currentUser;
     final verified = user?.emailVerified ?? false;
     return [
@@ -954,7 +989,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             },
           ),
           AquaButton(
-            label: 'Clear on-device history',
+            label: widget.isGuest
+                ? 'Clear eligible on-device history'
+                : 'Clear on-device history',
             icon: Icons.delete_outline_rounded,
             kind: AquaButtonKind.outlined,
             danger: true,
@@ -966,7 +1003,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       builder: (d) => AlertDialog(
                         title: const Text('Clear on-device history?'),
                         content: Text(
-                          '${data.localRecordCount} locally saved record(s) will be permanently deleted. Cloud records are not affected.',
+                          widget.isGuest
+                              ? 'Synced guest inspections, local pH records, and BLE readings will be removed from this device. Unsynced guest inspections and their images will be retained. Cloud records are not affected.'
+                              : '${data.localRecordCount} locally saved record(s) will be permanently deleted. Cloud records are not affected.',
                         ),
                         actions: [
                           TextButton(
@@ -984,7 +1023,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     try {
                       await data.clearLocal();
                       if (context.mounted) {
-                        showNotice(context, 'On-device history cleared.');
+                        showNotice(
+                          context,
+                          widget.isGuest
+                              ? 'Eligible history cleared. Unsynced guest inspections and images were kept.'
+                              : 'On-device history cleared.',
+                        );
                       }
                     } catch (_) {
                       if (context.mounted) {

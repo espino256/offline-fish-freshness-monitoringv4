@@ -15,6 +15,7 @@ import '../services/demo_session.dart';
 import '../services/firebase_service.dart';
 import '../services/monitoring_repository.dart';
 import '../services/sensor_monitor.dart';
+import '../services/ble_ph_monitor.dart';
 import '../services/role_admin_service.dart';
 import '../services/station_service.dart';
 import '../services/support_service.dart';
@@ -44,8 +45,12 @@ class AppShell extends StatefulWidget {
     this.firebaseStartupError,
     this.onRetryCloud,
     this.userUid,
+    this.guestProfileId,
+    this.onLinkGuest,
   });
   final String? userUid;
+  final String? guestProfileId;
+  final Future<void> Function(WorkspaceData data)? onLinkGuest;
   final String? firebaseStartupError;
   final VoidCallback? onRetryCloud;
   @override
@@ -57,6 +62,14 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   bool _humanCanSave = false;
   bool _refreshingPermissions = false;
   bool _retryingSync = false;
+  bool _bleStarted = false;
+  late final BlePhMonitor _bleMonitor = BlePhMonitor(
+    onReading: (reading) {
+      final data = _data;
+      if (data == null) return Future<bool>.value(false);
+      return data.recordBlePh(reading);
+    },
+  );
 
   @override
   void initState() {
@@ -74,7 +87,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _retrySynchronization() async {
-    if (_demo || !mounted || _retryingSync) return;
+    if (_demo || _guest || !mounted || _retryingSync) return;
     final uid = FirebaseService.currentUser?.uid;
     final data = _data;
     if (uid == null || data == null || data.ownerUid != uid) return;
@@ -115,6 +128,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   ];
 
   bool get _demo => _session?.enabled == true;
+  bool get _guest => widget.guestProfileId != null;
 
   @override
   void didChangeDependencies() {
@@ -123,6 +137,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_data == null || _session != session) {
       _session = session;
       _connect();
+    }
+    if (!_demo && !_bleStarted) {
+      _bleStarted = true;
+      unawaited(_bleMonitor.initialize());
     }
     _data?.setMonitoringEnabled(
       PreferencesScope.maybeOf(context)?.liveSensor ?? true,
@@ -134,13 +152,25 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _retryTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _data?.dispose();
+    _bleMonitor.dispose();
     super.dispose();
   }
 
   void _connect() {
     final old = _data;
     final monitoring = PreferencesScope.maybeOf(context)?.liveSensor ?? true;
-    if (_demo) {
+    if (_guest) {
+      _data = WorkspaceData(
+        live: Stream.value(const []),
+        readings: Stream.value(const []),
+        guestProfileId: widget.guestProfileId,
+      );
+      _role = 'Local guest';
+      _inspector = false;
+      _faculty = false;
+      _superAdmin = false;
+      _humanCanSave = false;
+    } else if (_demo) {
       final s = _session!;
       _data = WorkspaceData(
         live: s.live,
@@ -244,7 +274,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshRole() async {
-    if (_refreshingPermissions || _demo) return;
+    if (_refreshingPermissions || _demo || _guest) return;
     final expectedUid = FirebaseService.currentUser?.uid;
     if (expectedUid == null) return;
     _refreshingPermissions = true;
@@ -319,6 +349,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   void _refresh() {
     if (_demo) {
       _session!.refresh();
+    } else if (_guest) {
+      setState(() {
+        _connect();
+        _revision++;
+      });
     } else {
       setState(() {
         _connect();
@@ -332,6 +367,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   }
 
   Future<void> _signOut() async {
+    if (_guest) return;
     try {
       await FirebaseService.signOut();
       PaintingBinding.instance.imageCache.clear();
@@ -355,6 +391,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   String? _unavailableReason() {
     if (_demo) return null;
+    if (_guest) return 'Guest mode uses local AI, History, and BLE data only.';
     if (!FirebaseService.isReady) {
       return 'Firebase is not connected. Reconnect cloud services in Settings.';
     }
@@ -538,6 +575,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       0 => DashboardScreen(
         key: ValueKey('dashboard-$_revision'),
         data: data,
+        bleMonitor: _demo ? null : _bleMonitor,
         onRefresh: _refresh,
         onNavigate: _go,
         onGuide: () => _openGuide(context),
@@ -550,7 +588,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         telemetryUnavailableReason: unavailable,
         onRefreshTelemetry: _refresh,
         onNavigate: _go,
-        canSyncToCloud: _humanCanSave && !_demo,
+        canSyncToCloud: _humanCanSave && !_demo && !_guest,
       ),
       2 => HistoryScreen(
         key: ValueKey('history-$_revision'),
@@ -561,6 +599,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         key: const ValueKey('settings'),
         data: data,
         role: _role,
+        isGuest: _guest,
+        onLinkGuest: widget.onLinkGuest == null
+            ? null
+            : () => widget.onLinkGuest!(data),
         onRefresh: _refresh,
         onRetryCloud:
             widget.onRetryCloud ??
@@ -582,15 +624,20 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             latest: data.latest,
             sensorState: data.sensorMonitor?.state,
             demo: _demo,
+            guest: _guest,
             prefs: prefs,
             dark: dark,
             email:
                 FirebaseService.currentUser?.email ??
-                (_demo ? 'Demo session' : 'Account'),
+                (_demo
+                    ? 'Demo session'
+                    : _guest
+                    ? 'Local guest profile'
+                    : 'Account'),
             alerts: _alerts(prefs, data.latest),
             onAlerts: () => _showAlerts(_alerts(prefs, data.latest)),
             onTheme: () => _toggleTheme(prefs, dark),
-            support: !_demo && FirebaseService.currentUser != null,
+            support: !_demo && !_guest && FirebaseService.currentUser != null,
             onMenu: (value) {
               switch (value) {
                 case 'support':
@@ -609,9 +656,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         ),
         Theme(
           data: AppTheme.light,
-          child: AccountSetupNotice(onVerified: _refresh),
+          child: _guest
+              ? const SizedBox.shrink()
+              : AccountSetupNotice(onVerified: _refresh),
         ),
         if (!_demo &&
+            !_guest &&
             _inspector &&
             data.monitoringEnabled &&
             FirebaseService.currentUser?.emailVerified == true)
@@ -760,6 +810,7 @@ extension on _AppShellState {
     final station = _station;
     final stream = _stationSession;
     if (_demo ||
+        _guest ||
         !_inspector ||
         user == null ||
         !user.emailVerified ||
@@ -958,6 +1009,7 @@ class _TopBar extends StatelessWidget {
     required this.latest,
     this.sensorState,
     required this.demo,
+    required this.guest,
     required this.prefs,
     required this.dark,
     required this.email,
@@ -967,7 +1019,7 @@ class _TopBar extends StatelessWidget {
     required this.onMenu,
     this.support = false,
   });
-  final bool compact, medium, short, demo, dark, support;
+  final bool compact, medium, short, demo, guest, dark, support;
   final Telemetry? latest;
   final SensorState? sensorState;
   final AppPreferences? prefs;
@@ -1122,7 +1174,8 @@ class _TopBar extends StatelessWidget {
             dense: true,
           ),
         ),
-        const PopupMenuItem(
+        if (!guest)
+          const PopupMenuItem(
           value: 'signout',
           child: ListTile(
             leading: Icon(Icons.logout_rounded),

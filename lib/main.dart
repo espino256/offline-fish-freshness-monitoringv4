@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'core/app_preferences.dart';
@@ -10,9 +10,10 @@ import 'core/app_theme.dart';
 import 'screens/app_shell.dart';
 import 'screens/login_screen.dart';
 import 'services/auth_session_controller.dart';
+import 'services/cloud_history_service.dart';
 import 'services/firebase_service.dart';
-import 'services/supabase_storage_service.dart';
-import 'widgets/aqua_splash.dart';
+import 'services/guest_profile_store.dart';
+import 'services/workspace_data.dart';
 import 'widgets/auth_navigation.dart';
 import 'widgets/soft_ui.dart';
 
@@ -25,13 +26,6 @@ Future<void> main() async {
       ], await rootBundle.loadString('assets/licenses/libjpeg-turbo-$name'));
     }
   });
-  await FirebaseService.initialize();
-  // Supabase is optional at startup: Firebase login, IoT and history remain available.
-  try {
-    await SupabaseStorageService.initialize();
-  } on Object {
-    // Storage failures are shown when a user attempts to save an image.
-  }
   runApp(const AquaSenseApp());
 }
 
@@ -46,34 +40,69 @@ class _AquaSenseAppState extends State<AquaSenseApp> {
   final _preferences = AppPreferences();
   final _navigator = GlobalKey<NavigatorState>();
   AuthSessionController? _session;
+  final _guestProfiles = GuestProfileStore();
   String? _observedSessionUid;
-  bool _initializing = true;
+  String? _guestProfileId;
+  bool _firebaseInitializing = true;
+  int _firebaseInitializationAttempt = 0;
   String? _startupError;
   @override
   void initState() {
     super.initState();
     _preferences.load();
-    _initializeFirebase();
+    unawaited(_initializeFirebase());
   }
 
   Future<void> _initializeFirebase() async {
-    final splashDelay = Future<void>.delayed(
-      const Duration(milliseconds: 2500),
-    );
-    String? errorMessage;
-    try {
-      await (widget.initializeFirebase?.call() ?? FirebaseService.initialize())
-          .timeout(const Duration(milliseconds: 2500));
-    } catch (error) {
-      errorMessage = authMessage(error);
+    final attempt = ++_firebaseInitializationAttempt;
+    if (mounted) {
+      setState(() {
+        _firebaseInitializing = true;
+        _startupError = null;
+      });
     }
-    await splashDelay;
-    if (!mounted) return;
+
+    late final Future<void> initialization;
+    try {
+      initialization =
+          widget.initializeFirebase?.call() ?? FirebaseService.initialize();
+      await initialization.timeout(const Duration(seconds: 15));
+      _firebaseInitializationSucceeded(attempt);
+    } on TimeoutException catch (error) {
+      _firebaseInitializationFailed(attempt, error);
+      unawaited(_observeLateFirebaseInitialization(initialization, attempt));
+    } on Object catch (error) {
+      _firebaseInitializationFailed(attempt, error);
+    }
+  }
+
+  Future<void> _observeLateFirebaseInitialization(
+    Future<void> initialization,
+    int attempt,
+  ) async {
+    try {
+      await initialization;
+      _firebaseInitializationSucceeded(attempt);
+    } on Object catch (error) {
+      _firebaseInitializationFailed(attempt, error);
+    }
+  }
+
+  void _firebaseInitializationSucceeded(int attempt) {
+    if (!mounted || attempt != _firebaseInitializationAttempt) return;
     setState(() {
-      _initializing = false;
-      _startupError = errorMessage;
+      _firebaseInitializing = false;
+      _startupError = null;
     });
     if (FirebaseService.isReady) _attachSession();
+  }
+
+  void _firebaseInitializationFailed(int attempt, Object error) {
+    if (!mounted || attempt != _firebaseInitializationAttempt) return;
+    setState(() {
+      _firebaseInitializing = false;
+      _startupError = authMessage(error);
+    });
   }
 
   void _attachSession() {
@@ -109,7 +138,7 @@ class _AquaSenseAppState extends State<AquaSenseApp> {
       navigator: _navigator.currentState!,
     ).complete(uid);
     setState(() {
-      _initializing = false;
+      _firebaseInitializing = false;
       _startupError = null;
     });
   }
@@ -120,11 +149,91 @@ class _AquaSenseAppState extends State<AquaSenseApp> {
       _session!.accept(_session!.user!.uid);
       return;
     }
-    setState(() {
-      _initializing = true;
-      _startupError = null;
-    });
-    _initializeFirebase();
+    unawaited(_initializeFirebase());
+  }
+
+  Future<void> _continueAsGuest() async {
+    try {
+      final profile = await _guestProfiles.getOrCreateActive();
+      if (!mounted) return;
+      setState(() {
+        _guestProfileId = profile.id;
+        _startupError = null;
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(
+        () => _startupError = 'Could not create a local guest profile: $error',
+      );
+    }
+  }
+
+  Future<void> _linkGuest(WorkspaceData data) async {
+    final context = _navigator.currentContext;
+    if (context == null || data.guestProfileId == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Link guest inspections?'),
+        content: Text(
+          'Sign in to upload this profile’s fish images and inspection records to your account’s private cloud storage. Local copies remain on this device. BLE pH readings are not included.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+
+    if (FirebaseService.currentUser == null) {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => LoginScreen(
+            onRetry: _retryFirebase,
+            onAuthenticated: _authenticated,
+          ),
+        ),
+      );
+    }
+
+    final user = FirebaseService.currentUser;
+    if (user == null) {
+      if (context.mounted) {
+        showNotice(context, 'Sign in was canceled; guest data remains local.');
+      }
+      return;
+    }
+    try {
+      final result = await data.syncGuestInspections(
+        authenticatedUid: user.uid,
+        saveCloud: (draft) =>
+            CloudHistoryService.saveInspection(draft, uid: user.uid),
+        readCloudImagePath: (inspectionId) =>
+            CloudHistoryService.confirmedImageObjectPath(
+              inspectionId: inspectionId,
+              uid: user.uid,
+            ),
+      );
+      if (!context.mounted) return;
+      if (result.failures.isEmpty && mounted) {
+        setState(() => _guestProfileId = null);
+      }
+      final summary = result.failures.isEmpty
+          ? 'Synced ${result.synced} guest inspection(s). Local copies remain available on this device.'
+          : 'Synced ${result.synced}; ${result.failures.length} item(s) need retry. ${result.failures.first}';
+      showNotice(context, summary);
+    } on Object catch (error) {
+      if (context.mounted) {
+        showNotice(context, 'Guest sync failed; local data was kept: $error');
+      }
+    }
   }
 
   @override
@@ -154,7 +263,13 @@ class _AquaSenseAppState extends State<AquaSenseApp> {
     ),
   );
   Widget _home() {
-    if (_initializing) return const AquaSplash();
+    if (_guestProfileId != null) {
+      return AppShell(
+        key: ValueKey('guest-$_guestProfileId'),
+        guestProfileId: _guestProfileId,
+        onLinkGuest: _linkGuest,
+      );
+    }
     final user = _session?.user;
     if (user != null) {
       return AppShell(
@@ -166,12 +281,16 @@ class _AquaSenseAppState extends State<AquaSenseApp> {
     return LoginScreen(
       startupError:
           _startupError ??
-          (!FirebaseService.isReady
+          (!_firebaseInitializing &&
+                  !FirebaseService.isReady &&
+                  !FirebaseService.isConfigured
               ? 'Firebase authentication requires configuration. Add your local build configuration to sign in.'
               : null),
       authError: _session?.error,
+      firebaseInitializing: _firebaseInitializing,
       onRetry: _retryFirebase,
       onAuthenticated: _authenticated,
+      onContinueAsGuest: _continueAsGuest,
     );
   }
 }

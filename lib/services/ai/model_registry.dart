@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/experimental_ai.dart';
+import '../../models/visual_inspection.dart';
 
 /// Parsed only after byte integrity is established; fails closed on drift.
 class GillsModelManifest {
@@ -14,15 +15,39 @@ class GillsModelManifest {
       'e59bd95075b9cb14ec324f362974ef881ce99e1cf386846056be996d849ef100';
 
   static Future<GillsModelManifest> load({AssetBundle? bundle}) async {
-    final data = await (bundle ?? rootBundle).load(assetPath);
+    final ByteData data;
+    try {
+      data = await (bundle ?? rootBundle).load(assetPath);
+    } on Object catch (error) {
+      throw ModelMetadataException(
+        assetPath,
+        'Required Gills V3 manifest could not be loaded: $error',
+      );
+    }
     final bytes = data.buffer.asUint8List(
       data.offsetInBytes,
       data.lengthInBytes,
     );
-    if (sha256.convert(bytes).toString() != manifestSha256) {
-      throw const FormatException('Gills manifest integrity check failed.');
+    if (bytes.isEmpty) {
+      throw ModelMetadataException(
+        assetPath,
+        'Required Gills V3 manifest is empty.',
+      );
     }
-    return parse(jsonDecode(utf8.decode(bytes)));
+    if (sha256.convert(bytes).toString() != manifestSha256) {
+      throw ModelMetadataException(
+        assetPath,
+        'Gills V3 manifest integrity check failed.',
+      );
+    }
+    try {
+      return parse(jsonDecode(utf8.decode(bytes)));
+    } on FormatException catch (error) {
+      throw ModelMetadataException(
+        assetPath,
+        'Gills V3 manifest is malformed or conflicts with its model: ${error.message}',
+      );
+    }
   }
 
   static GillsModelManifest parse(Object? value) {
@@ -98,17 +123,62 @@ class V8ModelMetadata {
     if (path == null) {
       throw const FormatException('Model has no V8 metadata.');
     }
-    final text = await (bundle ?? rootBundle).loadString(path);
-    return parse(model, jsonDecode(text));
+    final String text;
+    try {
+      text = await (bundle ?? rootBundle).loadString(path);
+    } on Object catch (error) {
+      throw ModelMetadataException(
+        path,
+        'Required ${model.part.label} V8 metadata could not be loaded: $error',
+      );
+    }
+    if (text.trim().isEmpty) {
+      throw ModelMetadataException(
+        path,
+        'Required ${model.part.label} V8 metadata is empty.',
+      );
+    }
+    final Object? document;
+    try {
+      document = jsonDecode(text);
+    } on FormatException catch (error) {
+      throw ModelMetadataException(
+        path,
+        '${model.part.label} V8 metadata is malformed JSON: ${error.message}',
+      );
+    }
+    try {
+      return parse(model, document);
+    } on FormatException catch (error) {
+      throw ModelMetadataException(
+        path,
+        '${model.part.label} V8 metadata does not match the selected model: ${error.message}',
+      );
+    }
   }
 
   static V8ModelMetadata parse(ExperimentalFishModel model, Object? value) {
     bool equal(Object? a, Object b) => jsonEncode(a) == jsonEncode(b);
     if (value is! Map) throw const FormatException('Invalid V8 metadata.');
+    final expectedName = switch (model) {
+      ExperimentalFishModel.eyes => 'AquaSense V8 Eyes',
+      ExperimentalFishModel.scales => 'AquaSense V8 Scales',
+      _ => null,
+    };
+    final expectedPart = switch (model.part) {
+      FishPart.eyes => 'EYES',
+      FishPart.skinScales => 'SCALES',
+      FishPart.gills => 'GILLS',
+    };
     final input = value['input'];
     final output = value['output'];
     final variants = value['tflite_variants'];
-    if (input is! Map ||
+    if (!model.isV8 ||
+        expectedName == null ||
+        value['model'] != expectedName ||
+        value['part'] != expectedPart ||
+        value['backbone'] != 'EfficientNetV2B0' ||
+        input is! Map ||
         output is! Map ||
         variants is! Map ||
         value['primary_tflite'] != model.filename ||
@@ -124,6 +194,16 @@ class V8ModelMetadata {
     }
     return const V8ModelMetadata._();
   }
+}
+
+class ModelMetadataException implements Exception {
+  const ModelMetadataException(this.assetPath, this.message);
+
+  final String assetPath;
+  final String message;
+
+  @override
+  String toString() => '$message (asset: $assetPath)';
 }
 
 /// Verifies the manifest/metadata that belongs to [model].

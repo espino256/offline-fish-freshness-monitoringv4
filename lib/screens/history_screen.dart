@@ -13,6 +13,7 @@ import '../core/app_palette.dart';
 import '../core/app_preferences.dart';
 import '../core/formatting.dart';
 import '../models/fish_sample.dart';
+import '../models/ble_ph_reading.dart';
 import '../models/inspection_entry.dart';
 import '../models/inspection_ai_evidence.dart';
 import '../models/ph_measurement.dart';
@@ -138,6 +139,7 @@ enum HistoryKind {
     'Hardware Reading',
     Icons.memory_rounded,
   ),
+  ble('Bluetooth pH Readings', 'BLE pH', Icons.bluetooth_connected),
   confirmed(
     'Confirmed pH Measurements',
     'Confirmed pH',
@@ -202,6 +204,18 @@ List<HistoryRow> buildHistoryRows(WorkspaceData data) {
         result: null,
         modelDevice: device,
         local: false,
+      ),
+    for (final BlePhReading r in data.blePhReadings)
+      HistoryRow(
+        kind: HistoryKind.ble,
+        id: r.id,
+        time: r.receivedAt,
+        fishId: '-',
+        part: '-',
+        ph: r.ph,
+        result: null,
+        modelDevice: r.deviceId,
+        local: true,
       ),
     for (final PhMeasurementRecord m in data.confirmedPh)
       HistoryRow(
@@ -321,6 +335,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
   }
 
   Future<void> _loadAdminClaim() async {
+    if (widget.data.guestProfileId != null) return;
     try {
       final result = await FirebaseAuth.instance.currentUser
           ?.getIdTokenResult();
@@ -387,7 +402,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     ? r.entry?.aiPrediction
                     : null) ??
                 r.result ??
-                (r.ph == null || r.kind == HistoryKind.hardware
+                (r.ph == null ||
+                        r.kind == HistoryKind.hardware ||
+                        r.kind == HistoryKind.ble
                     ? null
                     : phBand(r.ph!));
             if (band != _result) return false;
@@ -539,6 +556,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (e?.thumb != null ||
+                      e?.localImagePath != null ||
+                      e?.localThumbnailPath != null ||
                       e?.imageStoragePath != null ||
                       e?.firebaseStoragePath != null)
                     Center(
@@ -548,6 +567,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
                           bytes: e!.thumb,
                           storagePath: e.imageStoragePath,
                           firebaseStoragePath: e.firebaseStoragePath,
+                          localImagePath: e.localImagePath,
+                          localThumbnailPath: e.localThumbnailPath,
                           size: 180,
                         ),
                       ),
@@ -565,7 +586,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(
+                          Wrap(
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 10,
+                            runSpacing: 6,
                             children: [
                               Text(
                                 'AI classification',
@@ -628,6 +652,21 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       'Experimental AI',
                       evidence.prediction ?? 'Inconclusive',
                     ),
+                    if (e?.aiProbabilities case final probabilities?
+                        when probabilities.length == 3) ...[
+                      line(
+                        'Fresh probability',
+                        '${(probabilities[0] * 100).toStringAsFixed(1)}%',
+                      ),
+                      line(
+                        'Moderate probability',
+                        '${(probabilities[1] * 100).toStringAsFixed(1)}%',
+                      ),
+                      line(
+                        'Spoiled probability',
+                        '${(probabilities[2] * 100).toStringAsFixed(1)}%',
+                      ),
+                    ],
                     line(
                       'Model score',
                       evidence.score == null
@@ -658,14 +697,15 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   ],
                   if (e?.imageSource != null)
                     line('Image source', e!.imageSource!),
-                  if (e?.syncStatus != null)
-                    line('Firestore sync', e!.syncStatus!),
+                  if (e?.syncStatus != null) line('Cloud sync', e!.syncStatus!),
                   if (e?.meanHue != null)
                     line('Mean hue', '${e!.meanHue!.toStringAsFixed(1)}°'),
                   if (e?.width != null && e!.width! > 0)
                     line('Image size', '${e.width} × ${e.height}'),
                   if (e?.imageStoragePath != null)
                     line('Private storage path', e!.imageStoragePath!),
+                  if (e?.localImagePath != null)
+                    line('Local image path', e!.localImagePath!),
                   if (e?.firebaseStoragePath != null)
                     line('Storage reference', e!.firebaseStoragePath!),
                   if ((e?.notes ?? '').isNotEmpty)
@@ -674,7 +714,14 @@ class _HistoryScreenState extends State<HistoryScreen> {
                         'Human notes',
                         evidence?.humanNotes ?? e?.notes ?? '',
                       ),
-                  line('Stored', row.local ? 'On this device only' : 'Cloud'),
+                  line(
+                    'Stored',
+                    row.local
+                        ? e?.syncStatus?.startsWith('Synced') == true
+                              ? 'On this device and private cloud'
+                              : 'On this device only'
+                        : 'Private cloud',
+                  ),
                   if (row.result != null &&
                       row.part != '-' &&
                       e?.part != null) ...[
@@ -717,19 +764,28 @@ class _HistoryScreenState extends State<HistoryScreen> {
     );
   }
 
-  bool _canEdit(HistoryRow row) =>
-      !widget.data.simulated &&
-      widget.data.canWriteCloud &&
-      !widget.data.isPendingInspection(row.id) &&
-      !row.local &&
-      row.kind == HistoryKind.ai &&
-      (_isAdmin ||
-          row.entry?.ownerUid == FirebaseAuth.instance.currentUser?.uid);
+  bool _canEdit(HistoryRow row) {
+    final entry = row.entry;
+    if (widget.data.simulated || row.kind != HistoryKind.ai || entry == null) {
+      return false;
+    }
+    if (row.local) {
+      if (widget.data.guestProfileId != null) return true;
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      return uid != null &&
+          widget.data.ownerUid == uid &&
+          (entry.ownerUid == null || entry.ownerUid == uid);
+    }
+    return widget.data.guestProfileId == null &&
+        widget.data.canWriteCloud &&
+        !widget.data.isPendingInspection(row.id) &&
+        (_isAdmin || entry.ownerUid == FirebaseAuth.instance.currentUser?.uid);
+  }
 
-  bool _canDelete(HistoryRow row) => widget.data.isPendingInspection(row.id)
-      ? false
-      : row.local
-      ? row.entry != null || row.kind == HistoryKind.confirmed
+  bool _canDelete(HistoryRow row) => row.local
+      ? row.entry != null ||
+            row.kind == HistoryKind.confirmed ||
+            row.kind == HistoryKind.ble
       : _canEdit(row);
 
   Future<void> _edit(HistoryRow row) async {
@@ -784,9 +840,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       ),
                       TextFormField(
                         controller: measurement,
+                        enabled: !row.local,
                         maxLength: 128,
                         decoration: const InputDecoration(
-                          labelText: 'Confirmed pH measurement ID (optional)',
+                          labelText: 'Confirmed pH measurement ID',
                         ),
                         validator: (value) =>
                             value == null ||
@@ -801,7 +858,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       Align(
                         alignment: Alignment.centerLeft,
                         child: Text(
-                          'pH values, fish part and AI evidence remain immutable. An associated pH record must belong to the same fish/session. To inspect another part, run a new inspection.',
+                          'pH association, fish part and AI evidence remain immutable. Human notes are stored separately from the original prediction. To inspect another part, run a new inspection.',
                           style: TextStyle(color: context.pal.muted),
                         ),
                       ),
@@ -824,29 +881,44 @@ class _HistoryScreenState extends State<HistoryScreen> {
                         }
                         setDialog(() => saving = true);
                         try {
-                          final sync =
-                              await CloudHistoryService.updateInspectionMetadata(
-                                id: row.id,
-                                expectedRevision: entry.revision,
-                                fishId: id.text,
-                                notes: notes.text,
-                                measurementId: measurement.text.trim().isEmpty
-                                    ? null
-                                    : measurement.text.trim(),
-                              );
+                          FirestoreSyncResult? sync;
+                          if (row.local) {
+                            await widget.data.updateLocalInspectionMetadata(
+                              id: row.id,
+                              fishId: id.text,
+                              humanNotes: notes.text,
+                            );
+                          } else {
+                            sync =
+                                await CloudHistoryService.updateInspectionMetadata(
+                                  id: row.id,
+                                  expectedRevision: entry.revision,
+                                  fishId: id.text,
+                                  notes: notes.text,
+                                  measurementId: measurement.text.trim().isEmpty
+                                      ? null
+                                      : measurement.text.trim(),
+                                );
+                          }
                           if (!dialog.mounted) return;
                           Navigator.pop(dialog);
                           if (mounted) {
-                            showNotice(context, switch (sync) {
-                              FirestoreSyncResult.completed =>
-                                'Inspection updated; Firestore synchronized.',
-                              FirestoreSyncResult.pending =>
-                                'Inspection updated; Firestore synchronization is pending.',
-                              FirestoreSyncResult.pendingAdminReconciliation =>
-                                'Inspection updated in Realtime Database; Firestore needs authorized admin reconciliation.',
-                              FirestoreSyncResult.failed =>
-                                'Inspection updated; Firestore synchronization failed.',
-                            });
+                            showNotice(
+                              context,
+                              sync == null
+                                  ? 'Local inspection updated.'
+                                  : switch (sync) {
+                                      FirestoreSyncResult.completed =>
+                                        'Inspection updated; Firestore synchronized.',
+                                      FirestoreSyncResult.pending =>
+                                        'Inspection updated; Firestore synchronization is pending.',
+                                      FirestoreSyncResult
+                                          .pendingAdminReconciliation =>
+                                        'Inspection updated in Realtime Database; Firestore needs authorized admin reconciliation.',
+                                      FirestoreSyncResult.failed =>
+                                        'Inspection updated; Firestore synchronization failed.',
+                                    },
+                            );
                           }
                         } catch (error) {
                           if (dialog.mounted) setDialog(() => saving = false);
@@ -906,6 +978,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
       if (row.local) {
         if (row.kind == HistoryKind.confirmed) {
           await widget.data.deleteLocalPh(row.id);
+        } else if (row.kind == HistoryKind.ble) {
+          await widget.data.deleteLocalBlePh(row.id);
         } else {
           await widget.data.deleteLocalInspection(row.id);
         }
@@ -1121,6 +1195,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
           runSpacing: 14,
           children: [
             summary(HistoryKind.hardware, 'Hardware pH Readings'),
+            summary(HistoryKind.ble, 'Local Bluetooth pH Readings'),
             summary(HistoryKind.confirmed, 'Confirmed pH Measurements'),
             summary(HistoryKind.ai, 'AI Image Inspections'),
             summary(HistoryKind.legacy, 'Legacy Image Analysis'),
@@ -1134,6 +1209,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
               for (final (k, label) in <(HistoryKind?, String)>[
                 (null, 'All History'),
                 (HistoryKind.hardware, 'Hardware Sensor Readings'),
+                (HistoryKind.ble, 'Bluetooth pH Readings'),
                 (HistoryKind.confirmed, 'Confirmed pH Measurements'),
                 (HistoryKind.ai, 'AI Inspection History'),
                 (HistoryKind.legacy, 'Legacy Image Analysis'),
@@ -1656,6 +1732,7 @@ class _SourceChip extends StatelessWidget {
     final p = context.pal;
     final color = switch (row.kind) {
       HistoryKind.hardware => p.accent,
+      HistoryKind.ble => const Color(0xFF008C95),
       HistoryKind.confirmed => const Color(0xFF8E5CD9),
       HistoryKind.ai => const Color(0xFF2F80ED),
       HistoryKind.legacy => p.inconclusive,
@@ -1705,6 +1782,8 @@ class _HistoryCard extends StatelessWidget {
                   bytes: row.entry!.thumb,
                   storagePath: row.entry!.imageStoragePath,
                   firebaseStoragePath: row.entry!.firebaseStoragePath,
+                  localImagePath: row.entry!.localImagePath,
+                  localThumbnailPath: row.entry!.localThumbnailPath,
                   size: 52,
                 ),
                 const SizedBox(width: 12),

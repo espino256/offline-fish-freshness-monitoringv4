@@ -21,6 +21,7 @@ import '../services/camera_service.dart';
 import '../services/cloud_history_service.dart';
 import '../services/demo_session.dart';
 import '../services/freshness_interpreter.dart';
+import '../services/guest_inspection_store.dart';
 import '../services/thumbnail_service.dart';
 import '../services/visual_inspection_service.dart';
 import '../services/workspace_data.dart';
@@ -97,6 +98,7 @@ class _CameraScreenState extends State<CameraScreen>
   FishPart _part = FishPart.gills;
   final _explainService = ExplainService();
   Uint8List? _frame, _sourceBytes, _thumb;
+  GuestImageReference? _guestImage;
   String _fileName = '';
   String _imageSource = 'camera';
   String? _pendingInspectionId;
@@ -117,6 +119,7 @@ class _CameraScreenState extends State<CameraScreen>
   String? _historyPhId;
 
   bool get _demo => _session?.enabled == true;
+  bool get _guest => widget.data.guestProfileId != null;
   bool get _securedCamera =>
       (_prefs?.camMode ?? Esp32CamMode.secured) == Esp32CamMode.secured;
   bool get _connected =>
@@ -246,6 +249,7 @@ class _CameraScreenState extends State<CameraScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _analysisRevision++;
+    if (!_saving && !_saved) unawaited(_discardStagedGuestImage());
     unawaited(_inference.dispose());
     if (kIsWeb &&
         !_securedCamera &&
@@ -744,6 +748,26 @@ class _CameraScreenState extends State<CameraScreen>
     final part = _part;
     final model = _model;
     final revision = ++_analysisRevision;
+    if (newImage && _guest) {
+      try {
+        await _discardStagedGuestImage();
+        _guestImage = await widget.data.stageGuestImage(bytes);
+      } on Object catch (error) {
+        if (mounted) {
+          setState(() {
+            _message = 'Could not store the image locally: $error';
+            _inspection = VisualInspectionResult(
+              part: part,
+              width: 0,
+              height: 0,
+              isImageUsable: false,
+              reason: 'The image could not be saved to private app storage.',
+            );
+          });
+        }
+        return;
+      }
+    }
     if (mounted) {
       setState(() {
         _saved = false;
@@ -804,8 +828,11 @@ class _CameraScreenState extends State<CameraScreen>
     final prefs = _prefs;
     final ai = result.experimentalAi;
     if (ai != null) {
+      final diagnostics = ai.diagnosticReport(_imageSource)
+        ..remove('imageSha256')
+        ..remove('preprocessedTensorSha256');
       debugPrint(
-        'AQUASENSE_AI_DIAGNOSTICS ${jsonEncode(ai.diagnosticReport(_imageSource))}',
+        'AQUASENSE_AI_DIAGNOSTICS ${jsonEncode(diagnostics)}',
       );
     }
     final verdict = ai == null
@@ -877,6 +904,7 @@ class _CameraScreenState extends State<CameraScreen>
 
   void _fail(String reason) {
     if (!mounted) return;
+    unawaited(_discardStagedGuestImage());
     setState(() {
       _analysisRevision++;
       _sourceBytes = null;
@@ -958,6 +986,7 @@ class _CameraScreenState extends State<CameraScreen>
 
   void _clearResult({bool keepMessage = false}) {
     if (!mounted || _saving) return;
+    unawaited(_discardStagedGuestImage());
     setState(() {
       _pendingInspectionId = null;
       _analysisRevision++;
@@ -974,6 +1003,19 @@ class _CameraScreenState extends State<CameraScreen>
       _captureAt = null;
       if (!keepMessage) _message = null;
     });
+  }
+
+  Future<void> _discardStagedGuestImage() async {
+    final image = _guestImage;
+    _guestImage = null;
+    if (image == null || !_guest) return;
+    try {
+      await widget.data.discardStagedGuestImage(image.id);
+    } on Object catch (error) {
+      if (mounted) {
+        setState(() => _message = 'Could not clean up the staged image: $error');
+      }
+    }
   }
 
   void _regionChanged() {
@@ -1097,7 +1139,7 @@ class _CameraScreenState extends State<CameraScreen>
           : 'local-${DateTime.now().microsecondsSinceEpoch}';
       var savedBytes = _sourceBytes;
       var savedThumb = _thumb;
-      if (_quarterTurns % 4 != 0 && savedBytes != null) {
+      if (!_guest && _quarterTurns % 4 != 0 && savedBytes != null) {
         final oriented = await compute(
           VisualInspectionService.preview,
           VisualInspectionRequest(
@@ -1121,21 +1163,23 @@ class _CameraScreenState extends State<CameraScreen>
         InspectionDraft(
           fishId: id,
           part: _part,
-          result: verdict.result,
+          result: VisualFreshness.inconclusive,
           model: ai!.model,
           width: inspection.width,
           height: inspection.height,
           inferenceStatus: ai.status.name,
           modelMappingVerified: ai.classMappingVerified,
-          confidence: verdict.confidence,
+          confidence: null,
           ph: _associatedPh(),
           measurement: _associatedMeasurement(),
           experimentalAi: ai,
           measurements: inspection.measurements,
           thumb: savedThumb,
-          imageBytes: savedBytes,
+          imageBytes: _guest ? _sourceBytes : savedBytes,
           imageSource: _imageSource,
           inspectionId: _pendingInspectionId,
+          localImageId: _guestImage?.id,
+          localImagePath: _guestImage?.path,
           onStatus: (message) {
             if (mounted) setState(() => _message = message);
           },
@@ -1147,6 +1191,7 @@ class _CameraScreenState extends State<CameraScreen>
         _saved = true;
         _message = auto ? 'Auto-saved. $status' : status;
       });
+      _guestImage = null;
     } on Object catch (error) {
       if (mounted) {
         setState(() => _message = 'Could not save inspection: $error');

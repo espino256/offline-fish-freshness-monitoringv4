@@ -1,25 +1,27 @@
+import 'dart:async';
+
 import 'package:aqua_sense/main.dart';
 import 'package:aqua_sense/screens/dashboard_screen.dart';
 import 'package:aqua_sense/screens/login_screen.dart';
 import 'package:aqua_sense/screens/register_screen.dart';
-import 'package:aqua_sense/widgets/aqua_splash.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets(
-    'splash lasts 2.5 seconds and opens login when no user is signed in',
-    (tester) async {
-      await tester.pumpWidget(const AquaSenseApp());
-      expect(find.byType(AquaSplash), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 2499));
-      expect(find.byType(AquaSplash), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 1));
-      await tester.pumpAndSettle();
-      expect(find.byType(LoginScreen), findsOneWidget);
-      expect(find.byType(DashboardScreen), findsNothing);
-    },
-  );
+  testWidgets('login renders immediately while Firebase initializes', (
+    tester,
+  ) async {
+    final firebase = Completer<void>();
+    await tester.pumpWidget(
+      AquaSenseApp(initializeFirebase: () => firebase.future),
+    );
+    expect(find.byType(LoginScreen), findsOneWidget);
+    expect(find.byKey(const Key('continue-as-guest')), findsOneWidget);
+    expect(find.byType(DashboardScreen), findsNothing);
+    firebase.complete();
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('login validates inputs and toggles visibility', (tester) async {
     await tester.pumpWidget(const MaterialApp(home: LoginScreen()));

@@ -41,6 +41,8 @@ void main() {
               'experimentalModel': 'aquasense_gills_v3_model.tflite',
               'inferenceStatus': 'completed',
               'sessionId': 'UI-FIXTURE',
+              'notes':
+                  'AQUASENSE_AI_V1\n{"experimentalPrediction":"Fresh","topClass":"Fresh","modelScore":0.8,"officialClassificationEnabled":false,"independentValidationCompleted":false,"classProbabilities":[0.8,0.15,0.05]}\n---\n',
             }),
           ]),
         );
@@ -70,7 +72,11 @@ void main() {
         await tester.tap(record);
         await tester.pumpAndSettle();
         expect(find.byType(AlertDialog), findsOneWidget);
-        expect(find.text('Result'), findsOneWidget);
+        expect(find.text('Experimental AI'), findsOneWidget);
+        expect(find.text('Fresh probability'), findsOneWidget);
+        expect(find.text('80.0%'), findsOneWidget);
+        expect(find.text('Moderate probability'), findsOneWidget);
+        expect(find.text('Spoiled probability'), findsOneWidget);
         expect(
           tester.takeException(),
           isNull,

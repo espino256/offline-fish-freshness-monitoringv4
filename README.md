@@ -96,6 +96,10 @@ Existing research screens, local persistence/report helpers and their tests rema
 
 ## ESP32 DevKit V1 wiring and calibration
 
+BLE pH monitoring setup, UUIDs, Android permissions, firmware operating modes,
+and clock/offline limitations are documented in
+[BLE pH Monitoring](docs/BLE_PH_MONITORING.md).
+
 Use a conditioned analog pH interface board; do not attach a bare electrode directly to GPIO34. Follow the supply requirements for your exact sensor-board revision. GPIO34 is ADC1 and input-only, so it works alongside Wi-Fi.
 
 | Connection | ESP32 DevKit V1 |

@@ -1,0 +1,472 @@
+  /* AquaSense V3.1 - ESP32 DevKit V1 / Arduino-ESP32 3.x / ArduinoJson 7.x
+    Calibration and simulation never publish; explicit SENSORTEST mode writes only /sensor_tests. START arms
+    automatic experimental fish telemetry after both buffer repeatability checks. FISH stays local-only; LIVE is compatible.
+    Existing Firebase RTDB schema is unchanged. No public database access.
+  */
+  #include <Arduino.h>
+  #include <Preferences.h>
+  #include <WiFi.h>
+  #include <WiFiClientSecure.h>
+  #include <HTTPClient.h>
+  #include <ArduinoJson.h>
+  #include <math.h>
+  #include <time.h>
+  #include <ctype.h>
+  #include <string.h>
+  #include <stdlib.h>
+  #include "secrets.h"
+  #include "firebase_roots.h"
+  #include "publishing_mode.h"
+  #include "freshness_led.h"
+
+  constexpr int PH_PIN=34, LED_GREEN=27, LED_YELLOW=25, LED_RED=26;
+  constexpr int SAMPLE_COUNT=51, TRIM_COUNT=10, WINDOW_SIZE=10;
+  constexpr float MIN_VOLTAGE=150.0f, MAX_VOLTAGE=3100.0f;
+  constexpr float MAX_WINDOW_SPREAD=10.0f, MAX_SAMPLE_SPREAD=60.0f, MAX_RAW_SPREAD=150.0f;
+  constexpr float VERIFY_TOLERANCE=0.10f;
+  constexpr uint32_t WIFI_RETRY_MS=15000, AUTH_RETRY_MS=30000, LIVE_INTERVAL_MS=5000;
+  constexpr uint32_t MAX_SAMPLE_GAP_MS=4000;
+  constexpr time_t MIN_CLOCK=1735689600; // 2025-01-01; TLS also checks certificate validity.
+  const char* AUTH_ENDPOINT="https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=";
+  const char* EXPECTED_DB="https://fish-freshness-monitor-default-rtdb.asia-southeast1.firebasedatabase.app";
+
+  // Exact V2.1 NVS binary layout and key. Never erase all flash.
+  struct CalibrationData { uint32_t version; float voltage7; float voltage4; };
+  static_assert(sizeof(CalibrationData)==12, "Unexpected V2.1 calibration layout");
+  bool validCalibration(const CalibrationData &c);
+  Preferences preferences;
+  CalibrationData calibration={21,NAN,NAN};
+  bool storageReady=false, calibrated=false, verified7=false, verified4=false;
+  float pending7=NAN, pending4=NAN;
+  float voltageWindow[WINDOW_SIZE];
+  float adcWindow[WINDOW_SIZE];
+  bool qualityWindow[WINDOW_SIZE];
+  int windowIndex=0, windowCount=0;
+  float filteredVoltage=NAN, filteredADC=NAN, windowSpread=NAN, sampleSpread=NAN, rawSpread=NAN;
+  float currentPH=NAN;
+  bool validVoltage=false, stableReading=false, saveRequested=false;
+  PhPublishingMode monitoring;
+  const char* testMedium="WATER";
+  const char* freshnessStatus="INCONCLUSIVE";
+  uint32_t lastBatchEnd=0, lastPublish=0, lastAuthAttempt=0, lastWiFiAttempt=0;
+  uint32_t tokenIssued=0, tokenLifetime=0;
+  bool authAttempted=false, wifiWasConnected=false, configOK=false;
+  String idToken;
+  String commandBuffer;
+  bool commandOverflow=false;
+
+  void allLEDsOff(){
+    digitalWrite(LED_GREEN,LOW); digitalWrite(LED_YELLOW,LOW); digitalWrite(LED_RED,LOW);
+  }
+  void setLEDs(const char* status){
+    digitalWrite(LED_GREEN,strcmp(status,"FRESH")==0?HIGH:LOW);
+    digitalWrite(LED_YELLOW,strcmp(status,"MODERATE")==0?HIGH:LOW);
+    digitalWrite(LED_RED,(strcmp(status,"SPOILED")==0 || strcmp(status,"SPOILED_WARNING_UNVERIFIED")==0)?HIGH:LOW);
+  }
+  void resetWindow(){
+    windowIndex=windowCount=0;
+    filteredVoltage=filteredADC=windowSpread=sampleSpread=rawSpread=currentPH=NAN;
+    stableReading=validVoltage=false;
+    freshnessStatus="INCONCLUSIVE";
+    lastBatchEnd=0;
+    allLEDsOff();
+  }
+  void stopFish(){
+    monitoring.stop(); saveRequested=false;
+    freshnessStatus="INCONCLUSIVE";
+    allLEDsOff();
+  }
+  bool validCalibration(const CalibrationData &c){
+    return c.version==21 && isfinite(c.voltage7) && isfinite(c.voltage4)
+      && c.voltage7>=MIN_VOLTAGE && c.voltage7<=MAX_VOLTAGE
+      && c.voltage4>=MIN_VOLTAGE && c.voltage4<=MAX_VOLTAGE
+      && c.voltage4-c.voltage7>=300.0f && c.voltage4-c.voltage7<=800.0f;
+  }
+  void loadCalibration(){
+    calibrated=verified7=verified4=false;
+    if(storageReady && preferences.getBytesLength("phcal21")==sizeof(calibration)){
+      CalibrationData c;
+      if(preferences.getBytes("phcal21",&c,sizeof(c))==sizeof(c) && validCalibration(c)){
+        calibration=c; calibrated=true;
+        Serial.println("V2.1 CALIBRATION LOADED FROM NVS");
+        Serial.printf("pH 7 voltage: %.2f mV | pH 4 voltage: %.2f mV\n",c.voltage7,c.voltage4);
+        Serial.println("Repeat VERIFY7 and VERIFY4 before START or FISH/LIVE."); return;
+      }
+    }
+    Serial.println("No valid saved V2.1 calibration. Run CAL7 then CAL4.");
+  }
+  bool stableNow(){
+    return stableReading && validVoltage && lastBatchEnd && uint32_t(millis()-lastBatchEnd)<MAX_SAMPLE_GAP_MS;
+  }
+  void captureCalibration(int point){
+    stopFish();
+    if(!stableNow()){ Serial.println("CAL FAILED: reading not stable or too old."); return; }
+    if(point==7){
+      pending7=filteredVoltage; pending4=NAN; calibrated=false; verified7=verified4=false;
+      Serial.printf("CAL7 captured: %.2f mV\n",pending7);
+      Serial.println("Rinse probe, use pH 4 buffer, NEW, wait for STABLE, CAL4.");
+      resetWindow(); return;
+    }
+    if(!isfinite(pending7)){ Serial.println("Run CAL7 first."); return; }
+    pending4=filteredVoltage;
+    CalibrationData candidate={21,pending7,pending4};
+    if(!validCalibration(candidate)){ Serial.println("CAL FAILED: implausible voltage difference."); return; }
+    if(!storageReady || preferences.putBytes("phcal21",&candidate,sizeof(candidate))!=sizeof(candidate)){
+      Serial.println("CAL FAILED: NVS write failed."); return;
+    }
+    CalibrationData check;
+    if(preferences.getBytes("phcal21",&check,sizeof(check))!=sizeof(check) || !validCalibration(check)
+      || check.voltage7!=candidate.voltage7 || check.voltage4!=candidate.voltage4){
+      Serial.println("CAL FAILED: NVS read-back failed."); return;
+    }
+    calibration=check; calibrated=true; verified7=verified4=false;
+    pending7=pending4=NAN;
+    Serial.println("CALIBRATION SAVED!");
+    Serial.printf("pH 7: %.2f mV | pH 4: %.2f mV\n",check.voltage7,check.voltage4);
+    resetWindow();
+  }
+  float calculatePH(float mv){
+    if(!calibrated || !validCalibration(calibration) || !isfinite(mv)) return NAN;
+    float ph=7.0f-3.0f*(mv-calibration.voltage7)/(calibration.voltage4-calibration.voltage7);
+    return isfinite(ph)&&ph>=0&&ph<=14 ? ph:NAN;
+  }
+  void verifyBuffer(int target){
+    stopFish();
+    float measured=calculatePH(filteredVoltage);
+    bool pass=calibrated&&stableNow()&&isfinite(measured)&&fabsf(measured-target)<=VERIFY_TOLERANCE;
+    if(target==7) verified7=pass; else verified4=pass;
+    Serial.printf("Expected pH: %d\n",target);
+    if(stableNow()&&isfinite(measured)) Serial.printf("Measured pH: %.3f\n",measured); else Serial.println("Measured pH: N/A");
+    Serial.printf("Verification: %s\n",pass?"PASSED":"FAILED");
+    if(verified7&&verified4) Serial.println("Both buffer checks passed. Move to the actual fish specimen before START; FISH remains local-only.");
+    resetWindow();
+  }
+  void resetCalibration(){
+    stopFish(); calibrated=verified7=verified4=false; pending7=pending4=NAN;
+    calibration={21,NAN,NAN}; resetWindow();
+    if(!storageReady || (preferences.isKey("phcal21")&&!preferences.remove("phcal21"))){
+      Serial.println("ERROR: NVS erase not verified."); return;
+    }
+    Serial.println("Saved calibration cleared.");
+  }
+
+  // Separate raw ADC conversions are paired with calibrated millivolt conversions.
+  // adcRaw is the actual trimmed average of raw ADC conversions, not inferred from voltage.
+  void updateSensor(){
+    if(lastBatchEnd && uint32_t(millis()-lastBatchEnd)>MAX_SAMPLE_GAP_MS) resetWindow();
+    uint32_t mv[SAMPLE_COUNT]; int raw[SAMPLE_COUNT];
+    bool allRawValid=true;
+    for(int i=0;i<SAMPLE_COUNT;i++){
+      raw[i]=analogRead(PH_PIN);
+      mv[i]=analogReadMilliVolts(PH_PIN);
+      if(raw[i]<=0 || raw[i]>=4095) allRawValid=false;
+      delay(20);
+    }
+    // Sort each series independently for trimmed means.
+    for(int i=0;i<SAMPLE_COUNT-1;i++) for(int j=i+1;j<SAMPLE_COUNT;j++){
+      if(mv[j]<mv[i]){ uint32_t t=mv[i]; mv[i]=mv[j]; mv[j]=t; }
+      if(raw[j]<raw[i]){ int t=raw[i]; raw[i]=raw[j]; raw[j]=t; }
+    }
+    float sumMV=0,sumADC=0;
+    for(int i=TRIM_COUNT;i<SAMPLE_COUNT-TRIM_COUNT;i++){ sumMV+=mv[i]; sumADC+=raw[i]; }
+    const int retained=SAMPLE_COUNT-2*TRIM_COUNT;
+    float latest=sumMV/retained, adc=sumADC/retained;
+    float batchRaw=mv[SAMPLE_COUNT-1]-mv[0];
+    float batchNoise=mv[SAMPLE_COUNT-TRIM_COUNT-1]-mv[TRIM_COUNT];
+    if(!allRawValid || !isfinite(latest) || latest<MIN_VOLTAGE || latest>MAX_VOLTAGE){
+      resetWindow(); Serial.printf("INVALID ADC/voltage: %.2f mV | ADC %.1f\n",latest,adc); return;
+    }
+    validVoltage=true; rawSpread=batchRaw; sampleSpread=batchNoise;
+    voltageWindow[windowIndex]=latest; adcWindow[windowIndex]=adc;
+    qualityWindow[windowIndex]=batchNoise<=MAX_SAMPLE_SPREAD && batchRaw<=MAX_RAW_SPREAD;
+    windowIndex=(windowIndex+1)%WINDOW_SIZE;
+    if(windowCount<WINDOW_SIZE) windowCount++;
+    float total=0,totalADC=0,lo=voltageWindow[0],hi=voltageWindow[0]; bool good=true;
+    for(int i=0;i<windowCount;i++){
+      float v=voltageWindow[i]; total+=v; totalADC+=adcWindow[i];
+      if(v<lo) lo=v; if(v>hi) hi=v; if(!qualityWindow[i]) good=false;
+    }
+    filteredVoltage=total/windowCount; filteredADC=totalADC/windowCount;
+    windowSpread=hi-lo;
+    stableReading=windowCount==WINDOW_SIZE && windowSpread<=MAX_WINDOW_SPREAD && good;
+    currentPH=stableReading?calculatePH(filteredVoltage):NAN;
+    lastBatchEnd=millis();
+  }
+  const char* classifyFreshness(float ph){
+    if(!monitoring.fish() || !calibrated || !verified7 || !verified4 || !validVoltage || !stableReading || !isfinite(ph)) return "INCONCLUSIVE";
+    // Experimental LED indication only. Extrapolated readings remain ineligible for Firebase.
+    return experimentalFreshnessLED(ph);
+  }
+  void testLEDs(bool simulated){
+    stopFish();
+    Serial.println(simulated?"SIMULATED LED DEMO - NOT FISH MEASUREMENTS":"PHYSICAL LED TEST");
+    const char* states[]={"FRESH","MODERATE","SPOILED"};
+    const char* labels[]={"6.35 -> FRESH","6.75 -> MODERATE","7.50 -> SPOILED WARNING (SIMULATED)"};
+    for(int i=0;i<3;i++){ Serial.println(simulated?labels[i]:states[i]); setLEDs(states[i]); delay(2000); allLEDsOff(); delay(300); }
+    Serial.println("INCONCLUSIVE / ALL OFF. TEST COMPLETE. No database writes.");
+    resetWindow();
+  }
+
+  // Network layer: HTTPS with public CA roots and hostname verification.
+  // Never print full URL, password, token or raw authentication response.
+  bool placeholder(const char* v){ return !v || !*v || strncmp(v,"YOUR_",5)==0; }
+  bool validConfig(){
+    if(placeholder(WIFI_SSID)||placeholder(FIREBASE_API_KEY)||placeholder(DEVICE_EMAIL)||placeholder(DEVICE_PASSWORD)||placeholder(DEVICE_UID)) return false;
+    if(strncmp(WIFI_PASSWORD,"YOUR_",5)==0) return false;
+    if(strcmp(FIREBASE_DATABASE_URL,EXPECTED_DB)!=0) return false;
+    for(const char* p=DEVICE_UID;*p;p++) if(!isalnum((unsigned char)*p)&&*p!='_'&&*p!='-') return false;
+    return true;
+  }
+  void clearToken(){ idToken=""; tokenIssued=tokenLifetime=0; }
+  bool clockReady(){ return time(nullptr)>=MIN_CLOCK; }
+  bool tokenReady(){
+    return idToken.length()>0 && tokenLifetime>0 && uint32_t(millis()-tokenIssued)<tokenLifetime;
+  }
+  void startWiFi(){
+    if(!configOK) return;
+    WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID,WIFI_PASSWORD); lastWiFiAttempt=millis();
+    Serial.println("Wi-Fi connecting...");
+  }
+  // HTTPClient performs blocking requests, bounded by configured timeouts.
+  // No redirects, no insecure fallback. Root header must be trusted and current.
+  int httpsRequest(const String &url,const char* method,const String &payload,String &response){
+    response="";
+    if(WiFi.status()!=WL_CONNECTED || !clockReady() || !url.startsWith("https://")) return -100;
+    WiFiClientSecure client; client.setCACert(AQUASENSE_ROOT_CA); client.setHandshakeTimeout(8);
+    HTTPClient http;
+    http.setConnectTimeout(5000); http.setTimeout(7000); http.setReuse(false);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    if(!http.begin(client,url)) return -101;
+    http.addHeader("Content-Type","application/json");
+    int code=http.sendRequest(method,payload);
+    // Only authentication needs the response; never log its contents.
+    if(code==200 && strcmp(method,"POST")==0 && url.startsWith(AUTH_ENDPOINT)) response=http.getString();
+    else if(code>=400 && !url.startsWith(AUTH_ENDPOINT)) {
+      JsonDocument errorDoc;
+      if(!deserializeJson(errorDoc,http.getString())) {
+        String reason=errorDoc["error"]|"";
+        reason.toLowerCase();
+        if(reason.indexOf("permission denied")>=0) Serial.println("RTDB error: Permission denied (check deployed rules and token claims).");
+        else if(reason.indexOf("token")>=0 || reason.indexOf("auth")>=0) Serial.println("RTDB error: Authentication/token rejected.");
+        else Serial.println("RTDB error: Server rejected request; inspect HTTP status.");
+      } else Serial.println("RTDB error: Non-JSON error response; inspect HTTP status.");
+    }
+    http.end(); return code;
+  }
+  bool signIn(){
+    authAttempted=true; lastAuthAttempt=millis();
+    JsonDocument request;
+    request["email"]=DEVICE_EMAIL; request["password"]=DEVICE_PASSWORD; request["returnSecureToken"]=true;
+    String body,response; serializeJson(request,body);
+    int code=httpsRequest(String(AUTH_ENDPOINT)+FIREBASE_API_KEY,"POST",body,response);
+    body=""; request.clear();
+    if(code!=200){ Serial.printf("Firebase AUTH failed: HTTP/transport %d\n",code); return false; }
+    JsonDocument result;
+    if(deserializeJson(result,response)){ Serial.println("Firebase AUTH response parse failed."); return false; }
+    const char* uid=result["localId"]|"";
+    const char* token=result["idToken"]|"";
+    const char* expires=result["expiresIn"]|"0";
+    unsigned long seconds=strtoul(expires,nullptr,10);
+    if(strcmp(uid,DEVICE_UID)!=0){ clearToken(); stopFish(); Serial.println("AUTH FAILED: signed-in UID differs from DEVICE_UID."); return false; }
+    if(strlen(token)<20 || seconds<120 || seconds>86400){ Serial.println("AUTH FAILED: invalid token response."); return false; }
+    idToken=token; tokenIssued=millis();
+    // Refresh by a new password sign-in 5 minutes before normal expiry.
+    tokenLifetime=(seconds>300?seconds-300:seconds/2)*1000UL;
+    Serial.println("Firebase AUTH OK - device UID matched. No database write yet.");
+    return true;
+  }
+  void serviceNetwork(){
+    if(!configOK) return;
+    if(WiFi.status()!=WL_CONNECTED){
+      if(wifiWasConnected){
+        wifiWasConnected=false; clearToken(); monitoring.transportLost(); saveRequested=false; resetWindow();
+        Serial.println("Wi-Fi disconnected; publishing paused. Operator mode retained; fresh samples required after reconnect.");
+      }
+      if(uint32_t(millis()-lastWiFiAttempt)>=WIFI_RETRY_MS){ lastWiFiAttempt=millis(); WiFi.reconnect(); }
+      return;
+    }
+    if(!wifiWasConnected){
+      wifiWasConnected=true; authAttempted=false;
+      configTime(0,0,"time.google.com","pool.ntp.org");
+      Serial.println("Wi-Fi CONNECTED; waiting for UTC clock/TLS.");
+    }
+    if(!clockReady()) return;
+    if(!tokenReady() && (!authAttempted || uint32_t(millis()-lastAuthAttempt)>=AUTH_RETRY_MS)){
+      // Stop displaying stale LED status while a blocking network operation runs.
+      allLEDsOff(); signIn();
+    }
+  }
+  bool eligibleReading(){
+    return monitoring.fish() && monitoring.live() && calibrated && verified7 && verified4 && validVoltage && stableReading
+      && isfinite(currentPH) && currentPH>=4.0f && currentPH<=7.0f
+      && isfinite(filteredADC) && filteredADC>0 && filteredADC<4095
+      && isfinite(filteredVoltage) && filteredVoltage>=MIN_VOLTAGE && filteredVoltage<=MAX_VOLTAGE
+      && lastBatchEnd && uint32_t(millis()-lastBatchEnd)<MAX_SAMPLE_GAP_MS;
+  }
+  bool writeMeasurement(bool historical){
+    serviceSerial(); // Honor STOP received during a previous blocking request.
+    if(!monitoring.mayPublishFish(eligibleReading(), tokenReady() && WiFi.status()==WL_CONNECTED && clockReady())) return false;
+    JsonDocument record;
+    record["deviceId"]=DEVICE_UID; record["ph"]=currentPH;
+    record["adcRaw"]=filteredADC; record["measuredVoltage"]=filteredVoltage/1000.0f;
+    record["stable"]=true; record["mode"]="FISH";
+    record["timestamp"][".sv"]="timestamp";
+    String payload; serializeJson(record,payload);
+    String url=FIREBASE_DATABASE_URL;
+    if(historical) url+="/readings.json";
+    else { url+="/telemetry/"; url+=DEVICE_UID; url+=".json"; }
+    url+="?print=silent&auth="; url+=idToken;
+    // Recheck after parsing commands. One in-flight write can finish after STOP is typed.
+    serviceSerial();
+    if(!eligibleReading()) return false;
+    allLEDsOff();
+    String ignored; int code=httpsRequest(url,historical?"POST":"PUT",payload,ignored);
+    bool ok=code==200 || code==204;
+    Serial.printf("%s %s | HTTP/transport %d\n",historical?"HISTORY":"TELEMETRY",ok?"OK":"FAILED",code);
+    if(code==401 || code==403){ clearToken(); authAttempted=true; lastAuthAttempt=millis(); Serial.println("Check device claims, token and RTDB rules. No public access fallback."); }
+    if(eligibleReading()) setLEDs(freshnessStatus);
+    else if(lastBatchEnd && uint32_t(millis()-lastBatchEnd)>=MAX_SAMPLE_GAP_MS) resetWindow();
+    return ok;
+  }
+  // Dedicated diagnostic snapshot: no fish status or historical record.
+  bool testEligible(){
+    return monitoring.diagnostic() && !monitoring.fish() && !monitoring.live() && calibrated && verified7 && verified4
+      && stableNow() && isfinite(currentPH) && currentPH>=0 && currentPH<=14
+      && isfinite(filteredADC) && filteredADC>0 && filteredADC<4095
+      && isfinite(filteredVoltage) && filteredVoltage>=MIN_VOLTAGE && filteredVoltage<=MAX_VOLTAGE;
+  }
+  void writeSensorTest(){
+    serviceSerial();
+    if(!testEligible() || !tokenReady() || WiFi.status()!=WL_CONNECTED || !clockReady()) return;
+    JsonDocument record;
+    record["deviceId"]=DEVICE_UID;
+    record["ph"]=currentPH;
+    record["adcRaw"]=filteredADC;
+    record["measuredVoltage"]=filteredVoltage/1000.0f;
+    record["timestamp"][".sv"]="timestamp";
+    record["medium"]=testMedium;
+    record["extrapolated"]=currentPH<4.0f || currentPH>7.0f;
+    record["stable"]=true;
+    record["mode"]="SENSOR_TEST";
+    String payload; serializeJson(record,payload);
+    String url=String(FIREBASE_DATABASE_URL)+"/sensor_tests/"+DEVICE_UID+".json?print=silent&auth="+idToken;
+    serviceSerial();
+    if(!testEligible()) return;
+    allLEDsOff();
+    String ignored; int code=httpsRequest(url,"PUT",payload,ignored);
+    Serial.printf("SENSOR TEST %s | HTTP/transport %d\n",(code==200||code==204)?"OK":"FAILED",code);
+    if(code==401||code==403){ stopFish(); clearToken(); authAttempted=true; lastAuthAttempt=millis(); }
+    if(lastBatchEnd && uint32_t(millis()-lastBatchEnd)>=MAX_SAMPLE_GAP_MS) resetWindow();
+  }
+  void startSensorTest(const char* medium){
+    stopFish(); resetWindow();
+    if(!calibrated||!verified7||!verified4||!configOK||!tokenReady()||WiFi.status()!=WL_CONNECTED){
+      Serial.println("SENSOR TEST blocked: verify both buffers and authenticate first."); return;
+    }
+    testMedium=medium; monitoring.startDiagnostic(true); lastPublish=millis();
+    Serial.printf("SENSOR TEST armed: %s. Only /sensor_tests; fish records disabled.\n",medium);
+  }
+
+  void showStatus(){
+    Serial.println("=== AQUASENSE V3.1 STATUS ===");
+    Serial.printf("NVS: %s | Calibration: %s\n",storageReady?"READY":"FAILED",calibrated?"SAVED":"REQUIRED");
+    Serial.printf("pH 7: %.2f mV | pH 4: %.2f mV\n",calibration.voltage7,calibration.voltage4);
+    Serial.printf("VERIFY7: %s | VERIFY4: %s\n",verified7?"PASSED":"PENDING",verified4?"PASSED":"PENDING");
+    Serial.printf("Wi-Fi: %s | UTC: %s | Firebase AUTH: %s\n",WiFi.status()==WL_CONNECTED?"CONNECTED":"OFFLINE",clockReady()?"READY":"WAITING",tokenReady()?"READY":"PENDING");
+    Serial.printf("Mode: %s | Cloud publishing: %s\n",monitoring.diagnostic()?"SENSOR TEST":monitoring.fish()?"EXPERIMENTAL FISH":"CALIBRATION/TEST",monitoring.diagnostic()?"TEST ONLY":monitoring.live()?"ARMED":"OFF");
+    if(monitoring.diagnostic()) Serial.printf("Test medium: %s\n",testMedium);
+    Serial.printf("Pending CAL7: %.2f | CAL4: %.2f\n",pending7,pending4);
+  }
+  void showHelp(){
+    Serial.println("CAL7, CAL4, VERIFY7, VERIFY4, NEW, STATUS, AUTH, TESTLED, TESTPH, START, FISH, LIVE, SAVE, STOP, RESET, HELP");
+    Serial.println("START: actual fish only; automatically publish eligible samples every 5s and resume after network recovery. STOP stays OFF.");
+    Serial.println("FISH: actual fish only, local experimental LEDs; LIVE: explicitly arm cloud writes after app audit.");
+    Serial.println("SAVE: one eligible raw sensor record to /readings; STOP: disable fish and cloud mode.");
+    Serial.println("TESTWATER, TESTBUFFER4, TESTBUFFER7: diagnostic cloud snapshots only. STOP before changing liquids.");
+    Serial.println("LEDs: green 6.20 to <6.50; yellow 6.50 to 7.00; red above 7.00 (unverified extrapolated warning only).");
+    Serial.println("Above pH 7 is not a validated spoilage result and is not published. Invalid/unstable readings: all LEDs OFF.");
+    Serial.println("RESET erases calibration; do not use for normal startup.");
+  }
+  void handleCommand(String cmd){
+    cmd.trim(); cmd.toUpperCase();
+    if(cmd=="NEW"){stopFish();resetWindow();Serial.println("Measurement window cleared.");}
+    else if(cmd=="CAL7") captureCalibration(7);
+    else if(cmd=="CAL4") captureCalibration(4);
+    else if(cmd=="VERIFY7") verifyBuffer(7);
+    else if(cmd=="VERIFY4") verifyBuffer(4);
+    else if(cmd=="STATUS") showStatus();
+    else if(cmd=="AUTH") {stopFish();clearToken();authAttempted=false;Serial.println("Authentication requested; no database writes.");}
+    else if(cmd=="TESTLED") testLEDs(false);
+    else if(cmd=="TESTPH") testLEDs(true);
+    else if(cmd=="TESTWATER") startSensorTest("WATER");
+    else if(cmd=="TESTBUFFER4") startSensorTest("BUFFER4");
+    else if(cmd=="TESTBUFFER7") startSensorTest("BUFFER7");
+    else if(cmd=="FISH"){
+      stopFish(); resetWindow();
+      if(monitoring.startFish(calibrated&&verified7&&verified4,false)){Serial.println("EXPERIMENTAL FISH mode: actual fish only. Cloud OFF until LIVE.");}
+      else Serial.println("FISH blocked: complete VERIFY7 and VERIFY4.");
+    }
+    else if(cmd=="START"){
+      stopFish(); resetWindow();
+      if(monitoring.startFish(calibrated&&verified7&&verified4&&configOK,true)){
+        lastPublish=millis()-LIVE_INTERVAL_MS;
+        Serial.println("START armed: actual fish only. Automatic telemetry waits for fresh stable samples, Wi-Fi, clock and device authentication.");
+      }else Serial.println("START blocked: complete VERIFY7 and VERIFY4 and check configuration.");
+    }
+    else if(cmd=="LIVE"){
+      if(monitoring.enableLive(calibrated&&verified7&&verified4&&configOK)){lastPublish=millis()-LIVE_INTERVAL_MS;Serial.println("LIVE armed: eligible actual fish readings only.");}
+      else Serial.println("LIVE blocked: enable verified FISH mode first.");
+    }
+    else if(cmd=="SAVE"){
+      if(eligibleReading()&&tokenReady()&&WiFi.status()==WL_CONNECTED) saveRequested=true;
+      else Serial.println("SAVE blocked: no eligible connected fish reading.");
+    }
+    else if(cmd=="STOP"){stopFish();resetWindow();Serial.println("Fish, sensor test and cloud modes OFF. Last database record remains; use timestamp to detect stale data.");}
+    else if(cmd=="RESET") resetCalibration();
+    else if(cmd=="HELP") showHelp();
+    else if(cmd.length()) Serial.println("Unknown command. Type HELP.");
+  }
+  void serviceSerial(){
+    while(Serial.available()){
+      char c=(char)Serial.read();
+      if(c=='\r') continue;
+      if(c=='\n'){
+        if(!commandOverflow) handleCommand(commandBuffer); else Serial.println("Command too long.");
+        commandBuffer=""; commandOverflow=false;
+      }else if(commandBuffer.length()<48 && !commandOverflow) commandBuffer+=c;
+      else commandOverflow=true;
+    }
+  }
+  void printReading(){
+    Serial.print("Voltage: "); if(validVoltage) Serial.printf("%.2f mV",filteredVoltage); else Serial.print("N/A");
+    Serial.print(" | pH: "); if(isfinite(currentPH)){Serial.printf("%.3f",currentPH);if(currentPH<4.0f||currentPH>7.0f) Serial.print(" (EXTRAPOLATED)");}else Serial.print("N/A");
+    Serial.printf(" | ADC: %.1f | Spread: %.2f | Noise: %.2f | Raw: %.2f | Samples: %d/%d",filteredADC,windowSpread,sampleSpread,rawSpread,windowCount,WINDOW_SIZE);
+    Serial.printf(" | Reading: %s | Cal: %s | Status: %s | Cloud: %s\n",!validVoltage?"INVALID":windowCount<WINDOW_SIZE?"COLLECTING":stableReading?"STABLE":"UNSTABLE",calibrated?"SAVED":"REQUIRED",freshnessStatus,monitoring.diagnostic()?"TEST ONLY":monitoring.live()?"ARMED":"OFF");
+  }
+  void setup(){
+    Serial.begin(115200);
+    pinMode(PH_PIN,INPUT); pinMode(LED_GREEN,OUTPUT); pinMode(LED_YELLOW,OUTPUT); pinMode(LED_RED,OUTPUT); allLEDsOff();
+    analogReadResolution(12); analogSetPinAttenuation(PH_PIN,ADC_11db);
+    storageReady=preferences.begin("aquasense",false);
+    Serial.println("\nAQUASENSE V3.1 - SECURE IOT");
+    loadCalibration(); resetWindow(); showHelp();
+    configOK=validConfig();
+    if(configOK) startWiFi(); else Serial.println("CONFIG ERROR: check local secrets.h. Local calibration still available.");
+  }
+  void loop(){
+    serviceSerial(); serviceNetwork();
+    updateSensor(); freshnessStatus=classifyFreshness(currentPH); setLEDs(freshnessStatus); printReading();
+    serviceSerial(); // process STOP or NEW before sending any newly queued write
+    if(saveRequested){
+      saveRequested=false;
+      if(!writeMeasurement(true)) Serial.println("SAVE not confirmed. Do not blindly retry; inspect history first.");
+    }
+    if(testEligible()&&tokenReady()&&uint32_t(millis()-lastPublish)>=LIVE_INTERVAL_MS){
+      lastPublish=millis(); writeSensorTest();
+    }
+    if(eligibleReading()&&tokenReady()&&WiFi.status()==WL_CONNECTED&&uint32_t(millis()-lastPublish)>=LIVE_INTERVAL_MS){
+      lastPublish=millis(); writeMeasurement(false);
+    }
+    delay(200);
+  }

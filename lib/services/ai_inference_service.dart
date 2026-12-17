@@ -201,6 +201,8 @@ class AiInferenceService {
           model: model,
           status: error is AiRuntimeException
               ? error.status
+              : error is ModelMetadataException
+              ? ExperimentalAiStatus.modelUnavailable
               : error is GillsPreprocessingUnavailable
               ? ExperimentalAiStatus.runtimeUnavailable
               : ExperimentalAiStatus.failed,

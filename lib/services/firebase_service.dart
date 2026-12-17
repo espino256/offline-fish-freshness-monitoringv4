@@ -74,7 +74,17 @@ abstract final class FirebaseService {
     );
   }
 
-  static bool get isConfigured => true;
+  static bool get isConfigured {
+    try {
+      final configuration = options;
+      return configuration.apiKey.trim().isNotEmpty &&
+          configuration.appId.trim().isNotEmpty &&
+          configuration.projectId.trim().isNotEmpty &&
+          (!kIsWeb || configuration.authDomain?.trim().isNotEmpty == true);
+    } on UnsupportedError {
+      return false;
+    }
+  }
 
   static FirebaseOptions get options => DefaultFirebaseOptions.currentPlatform;
 

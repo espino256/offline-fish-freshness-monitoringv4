@@ -12,12 +12,16 @@ class LoginScreen extends StatefulWidget {
     super.key,
     this.startupError,
     this.authError,
+    this.firebaseInitializing = false,
     this.onRetry,
     this.onAuthenticated,
+    this.onContinueAsGuest,
   });
   final String? startupError, authError;
+  final bool firebaseInitializing;
   final VoidCallback? onRetry;
   final ValueChanged<String>? onAuthenticated;
+  final VoidCallback? onContinueAsGuest;
   @override
   State<LoginScreen> createState() => _LoginScreenState();
 }
@@ -38,7 +42,13 @@ class _LoginScreenState extends State<LoginScreen> {
 
   void _feedback(String message) {
     setState(() => _message = message);
-    showAuthFeedback(context, message);
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+  }
+
+  void _retryFirebase() {
+    if (_busy || widget.firebaseInitializing) return;
+    setState(() => _message = null);
+    widget.onRetry?.call();
   }
 
   bool _hasEmail(String email) => email.isNotEmpty && email.contains('@');
@@ -117,101 +127,130 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => PopScope(
-    canPop: !_busy,
-    child: AuthLayout(
-      title: 'Welcome back',
-      subtitle: 'Sign in securely with your Firebase account.',
-      child: Form(
-        key: _form,
-        child: AutofillGroup(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (widget.startupError != null || widget.authError != null) ...[
-                SoftPanel(
-                  inset: true,
-                  padding: const EdgeInsets.all(14),
-                  child: Text(widget.startupError ?? widget.authError!),
-                ),
-                const SizedBox(height: 20),
-              ],
-              SoftField(
-                child: TextFormField(
-                  controller: _emailController,
-                  readOnly: _busy,
-                  keyboardType: TextInputType.emailAddress,
-                  autofillHints: const [AutofillHints.username],
-                  textInputAction: TextInputAction.next,
-                  decoration: const InputDecoration(
-                    labelText: 'Email address',
-                    prefixIcon: Icon(Icons.alternate_email),
+  Widget build(BuildContext context) {
+    final visibleError = _message ?? widget.authError ?? widget.startupError;
+    return PopScope(
+      canPop: !_busy,
+      child: AuthLayout(
+        title: 'Welcome back',
+        subtitle: 'Sign in securely with your Firebase account.',
+        child: Form(
+          key: _form,
+          child: AutofillGroup(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (widget.firebaseInitializing) ...[
+                  const SoftPanel(
+                    inset: true,
+                    padding: EdgeInsets.all(14),
+                    child: Text(
+                      'Connecting to Firebase for account access. Guest Mode is available while it connects.',
+                      key: Key('firebase-initializing'),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                ],
+                if (visibleError != null) ...[
+                  SoftPanel(
+                    inset: true,
+                    padding: const EdgeInsets.all(14),
+                    child: Text(visibleError, key: const Key('auth-message')),
+                  ),
+                  if (widget.startupError != null && widget.onRetry != null)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: widget.firebaseInitializing
+                            ? null
+                            : _retryFirebase,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Retry Firebase'),
+                      ),
+                    ),
+                  const SizedBox(height: 20),
+                ],
+                SoftField(
+                  child: TextFormField(
+                    controller: _emailController,
+                    readOnly: _busy,
+                    keyboardType: TextInputType.emailAddress,
+                    autofillHints: const [AutofillHints.username],
+                    textInputAction: TextInputAction.next,
+                    decoration: const InputDecoration(
+                      labelText: 'Email address',
+                      prefixIcon: Icon(Icons.alternate_email),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 20),
-              SoftField(
-                child: TextFormField(
-                  controller: _passwordController,
-                  readOnly: _busy,
-                  obscureText: _hidden,
-                  autofillHints: const [AutofillHints.password],
-                  onFieldSubmitted: (_) => _signIn(),
-                  decoration: InputDecoration(
-                    labelText: 'Password',
-                    prefixIcon: const Icon(Icons.lock_outline),
-                    suffixIcon: IconButton(
-                      tooltip: _hidden ? 'Show password' : 'Hide password',
-                      onPressed: () => setState(() => _hidden = !_hidden),
-                      icon: Icon(
-                        _hidden
-                            ? Icons.visibility_outlined
-                            : Icons.visibility_off_outlined,
+                const SizedBox(height: 20),
+                SoftField(
+                  child: TextFormField(
+                    controller: _passwordController,
+                    readOnly: _busy,
+                    obscureText: _hidden,
+                    autofillHints: const [AutofillHints.password],
+                    onFieldSubmitted: (_) => _signIn(),
+                    decoration: InputDecoration(
+                      labelText: 'Password',
+                      prefixIcon: const Icon(Icons.lock_outline),
+                      suffixIcon: IconButton(
+                        tooltip: _hidden ? 'Show password' : 'Hide password',
+                        onPressed: () => setState(() => _hidden = !_hidden),
+                        icon: Icon(
+                          _hidden
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(
-                  onPressed: _resetPassword,
-                  child: const Text('Forgot password?'),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: _resetPassword,
+                    child: const Text('Forgot password?'),
+                  ),
                 ),
-              ),
-              if (_message != null)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 16),
-                  child: Text(_message!, key: const Key('auth-message')),
+                SoftButton(
+                  label: _busy ? 'Please wait…' : 'Sign in securely',
+                  icon: Icons.login,
+                  primary: true,
+                  busy: _busy,
+                  onPressed: _signIn,
                 ),
-              SoftButton(
-                label: _busy ? 'Please wait…' : 'Sign in securely',
-                icon: Icons.login,
-                primary: true,
-                busy: _busy,
-                onPressed: _signIn,
-              ),
-              const SizedBox(height: 16),
-              // Google sign-in is hidden until it is configured for the web.
-              SoftButton(
-                label: 'Create an account',
-                icon: Icons.person_add_alt,
-                onPressed: () {
-                  if (!_busy) {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => RegisterScreen(
-                          onAuthenticated: widget.onAuthenticated,
+                const SizedBox(height: 16),
+                // Google sign-in is hidden until it is configured for the web.
+                SoftButton(
+                  label: 'Create an account',
+                  icon: Icons.person_add_alt,
+                  onPressed: () {
+                    if (!_busy) {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => RegisterScreen(
+                            onAuthenticated: widget.onAuthenticated,
+                          ),
                         ),
-                      ),
-                    );
-                  }
-                },
-              ),
-            ],
+                      );
+                    }
+                  },
+                ),
+                if (widget.onContinueAsGuest != null) ...[
+                  const SizedBox(height: 12),
+                  TextButton.icon(
+                    key: const Key('continue-as-guest'),
+                    onPressed: _busy ? null : widget.onContinueAsGuest,
+                    icon: const Icon(Icons.offline_bolt_outlined),
+                    label: const Text('Continue as a local guest'),
+                  ),
+                ],
+              ],
+            ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

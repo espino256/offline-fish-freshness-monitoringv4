@@ -9,6 +9,7 @@ import '../core/formatting.dart';
 import '../models/telemetry.dart';
 import '../models/visual_inspection.dart';
 import '../services/firebase_service.dart';
+import '../services/local_image_file.dart';
 import '../services/supabase_storage_service.dart';
 
 /// Status colour for a freshness label in the active palette.
@@ -489,12 +490,16 @@ class ImageThumb extends StatefulWidget {
     this.bytes,
     this.storagePath,
     this.firebaseStoragePath,
+    this.localImagePath,
+    this.localThumbnailPath,
     this.size = 48,
     this.icon = Icons.image_outlined,
   });
   final Uint8List? bytes;
   final String? storagePath;
   final String? firebaseStoragePath;
+  final String? localImagePath;
+  final String? localThumbnailPath;
   final double size;
   final IconData icon;
 
@@ -506,6 +511,7 @@ class _ImageThumbState extends State<ImageThumb> {
   Timer? _urlRefresh;
   Future<String>? _signedUrl;
   Future<Uint8List?>? _firebaseImage;
+  Future<Uint8List?>? _localImage;
   String? _path;
   String? _firebasePath;
 
@@ -519,7 +525,9 @@ class _ImageThumbState extends State<ImageThumb> {
   void didUpdateWidget(covariant ImageThumb oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.storagePath != widget.storagePath ||
-        oldWidget.firebaseStoragePath != widget.firebaseStoragePath) {
+        oldWidget.firebaseStoragePath != widget.firebaseStoragePath ||
+        oldWidget.localImagePath != widget.localImagePath ||
+        oldWidget.localThumbnailPath != widget.localThumbnailPath) {
       _loadUrl();
     }
   }
@@ -543,6 +551,20 @@ class _ImageThumbState extends State<ImageThumb> {
     _firebaseImage = _firebasePath == null
         ? null
         : FirebaseService.downloadImage(_firebasePath!);
+    _localImage = widget.localImagePath == null &&
+            widget.localThumbnailPath == null
+        ? null
+        : _readLocalPreview();
+  }
+
+  Future<Uint8List?> _readLocalPreview() async {
+    final thumbnailPath = widget.localThumbnailPath;
+    if (thumbnailPath != null) {
+      final thumbnail = await readLocalImageFile(thumbnailPath);
+      if (thumbnail != null) return thumbnail;
+    }
+    final imagePath = widget.localImagePath;
+    return imagePath == null ? null : readLocalImageFile(imagePath);
   }
 
   Future<String> _createUrl(String path) =>
@@ -551,7 +573,29 @@ class _ImageThumbState extends State<ImageThumb> {
   Future<void> _openFullImage() async {
     final path = widget.storagePath;
     final firebasePath = widget.firebaseStoragePath;
+    final localPath = widget.localImagePath;
     final bytes = widget.bytes;
+    if (localPath != null) {
+      try {
+        final localBytes = await readLocalImageFile(localPath);
+        if (localBytes == null) return;
+        if (!mounted) return;
+        await showDialog<void>(
+          context: context,
+          builder: (context) => Dialog(
+            insetPadding: const EdgeInsets.all(16),
+            child: InteractiveViewer(
+              minScale: 0.5,
+              maxScale: 5,
+              child: Image.memory(localBytes, fit: BoxFit.contain),
+            ),
+          ),
+        );
+      } on Object {
+        if (mounted) setState(_loadUrl);
+      }
+      return;
+    }
     if (path == null && firebasePath == null && bytes == null) {
       setState(_loadUrl); // Retry a failed signed URL request.
       return;
@@ -605,6 +649,7 @@ class _ImageThumbState extends State<ImageThumb> {
     final bytes = widget.bytes;
     final path = widget.storagePath;
     final firebasePath = widget.firebaseStoragePath;
+    final localImage = _localImage;
     return ClipRRect(
       borderRadius: BorderRadius.circular(10),
       child: InkWell(
@@ -618,6 +663,28 @@ class _ImageThumbState extends State<ImageThumb> {
                 gaplessPlayback: true,
                 excludeFromSemantics: true,
                 errorBuilder: (_, _, _) => placeholder,
+              )
+            : localImage != null
+            ? FutureBuilder<Uint8List?>(
+                future: localImage,
+                builder: (context, snapshot) => snapshot.hasData
+                    ? Image.memory(
+                        snapshot.data!,
+                        width: widget.size,
+                        height: widget.size,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => placeholder,
+                      )
+                    : snapshot.hasError ||
+                          snapshot.connectionState == ConnectionState.done
+                    ? placeholder
+                    : SizedBox(
+                        width: widget.size,
+                        height: widget.size,
+                        child: const Center(
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
               )
             : firebasePath != null && _firebaseImage != null
             ? FutureBuilder<Uint8List?>(

@@ -2,14 +2,17 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/inspection_ai_evidence.dart';
 import '../models/inspection_entry.dart';
 import '../models/ph_measurement.dart';
 
 /// Device-only copy of records the cloud did not accept (for example when the
 /// account lacks the inspector role) so that saving always works.
 class LocalHistoryStore {
-  LocalHistoryStore({String? ownerUid})
-    : _scope = ownerUid == null
+  LocalHistoryStore({String? ownerUid, String? localOwnerId})
+    : _scope = localOwnerId != null
+          ? '.guest.${Uri.encodeComponent(localOwnerId)}'
+          : ownerUid == null
           ? '.demo'
           : '.uid.${Uri.encodeComponent(ownerUid)}';
   final String _scope;
@@ -56,6 +59,24 @@ class LocalHistoryStore {
   Future<void> addInspection(InspectionEntry entry) async {
     final rows = await _readList(_inspectionKey);
     rows.insert(0, Map<String, dynamic>.from(entry.toJson()));
+    await _writeList(_inspectionKey, rows);
+  }
+
+  Future<void> updateInspectionMetadata({
+    required String id,
+    required String fishId,
+    required String humanNotes,
+  }) async {
+    final rows = await _readList(_inspectionKey);
+    final index = rows.indexWhere((row) => row['id'] == id);
+    if (index < 0) throw StateError('Inspection no longer exists.');
+    final row = rows[index];
+    row
+      ..['fishId'] = fishId.trim()
+      ..['notes'] = InspectionAiEvidence.mergeHumanNotes(
+        row['notes'] as String?,
+        humanNotes,
+      );
     await _writeList(_inspectionKey, rows);
   }
 

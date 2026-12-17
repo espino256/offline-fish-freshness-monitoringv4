@@ -11,7 +11,9 @@ import '../models/telemetry.dart';
 import '../models/visual_inspection.dart';
 import '../services/workspace_data.dart';
 import '../services/sensor_monitor.dart';
+import '../services/ble_ph_monitor.dart';
 import '../widgets/aqua_ui.dart';
+import '../widgets/ble_ph_card.dart';
 
 class DashboardFreshnessStats {
   const DashboardFreshnessStats(this.counts, this.unclassified);
@@ -61,6 +63,7 @@ class DashboardScreen extends StatefulWidget {
     this.onGuide,
     this.onRecordPh,
     this.telemetryUnavailableReason,
+    this.bleMonitor,
   });
 
   final WorkspaceData data;
@@ -69,6 +72,7 @@ class DashboardScreen extends StatefulWidget {
   final VoidCallback? onGuide;
   final VoidCallback? onRecordPh;
   final String? telemetryUnavailableReason;
+  final BlePhMonitor? bleMonitor;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -105,7 +109,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.data,
+    listenable: Listenable.merge([
+      widget.data,
+      if (widget.bleMonitor != null) widget.bleMonitor!,
+    ]),
     builder: (context, _) => _content(context),
   );
 
@@ -144,10 +151,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ? '0%'
             : '${(n / classifiedTotal * 100).toStringAsFixed(1)}%';
         final latest = data.latest;
+        final ble = widget.bleMonitor;
+        final bleReading = ble?.reading;
+        final currentPh = ble == null ? latest?.ph : bleReading?.ph;
+        final currentTime = ble == null
+            ? latest?.timestamp
+            : ble.lastReceivedAt;
         final paused = prefs?.liveSensor == false;
         final stale =
             latest != null && !data.simulated && latest.isStale(data.sensorNow);
-        final latestBand = latest == null ? null : phBand(latest.ph);
+        final latestBand = currentPh == null ? null : phBand(currentPh);
         final sensorState = data.sensorMonitor?.state;
         final (start, end) = _window();
         final windowReadings = [
@@ -199,9 +212,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 icon: Icons.science_outlined,
                 color: p.accent,
                 label: 'Latest pH',
-                value: latest == null || paused
+                value: currentPh == null || paused
                     ? 'N/A'
-                    : latest.ph.toStringAsFixed(2),
+                    : currentPh.toStringAsFixed(2),
                 badge: latestBand == null || paused
                     ? null
                     : sensorState != null && sensorState != SensorState.online
@@ -217,7 +230,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         dense: true,
                       )
                     : FreshnessChip(latestBand, dense: true),
-                caption: latest == null
+                caption: ble != null
+                    ? currentTime == null
+                          ? 'Bluetooth: ${ble.state.name}'
+                          : 'Received: ${formatDateTime(currentTime, style)}'
+                    : latest == null
                     ? (blocked ?? 'Waiting for ESP32')
                     : 'Updated: ${formatDateTime(latest.timestamp, style)}',
               ),
@@ -498,13 +515,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
           );
         }
 
-        final sensorCard = _SensorCard(
-          data: data,
-          blockedReason: blocked,
-          paused: paused,
-          style: style,
-          onRefresh: widget.onRefresh,
-        );
+        final Widget sensorCard = widget.bleMonitor == null
+            ? _SensorCard(
+                data: data,
+                blockedReason: blocked,
+                paused: paused,
+                style: style,
+                onRefresh: widget.onRefresh,
+              )
+            : BlePhCard(monitor: widget.bleMonitor!);
         final analyticsCard = _AnalyticsCard(
           data: data,
           readings: windowReadings,
