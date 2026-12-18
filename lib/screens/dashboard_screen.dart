@@ -315,7 +315,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ),
               ),
               const SizedBox(height: 10),
-              if (data.readingsError != null)
+              if (data.readingsError != null && data.blePhReadings.isEmpty)
                 const EmptyHint(
                   icon: Icons.cloud_off_rounded,
                   text:
@@ -324,6 +324,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               else
                 PhLineChart(
                   readings: windowReadings,
+                  bleReadings: data.blePhReadings,
                   start: start,
                   end: end,
                   format: style,

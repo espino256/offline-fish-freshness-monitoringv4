@@ -11,11 +11,33 @@
   "functions": {
     "source": "functions"
   },
-    "emulators": {
-    "firestore": { "port": 8080 },
-    "database": { "port": 9000 },
-    "storage": { "port": 9199 },
+  "emulators": {
+    "firestore": {
+      "port": 8080
+    },
+    "database": {
+      "port": 9000
+    },
+    "storage": {
+      "port": 9199
+    },
     "singleProjectMode": true,
-    "ui": { "enabled": false }
+    "ui": {
+      "enabled": false
+    }
+  },
+  "hosting": {
+    "public": "build/web",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
   }
 }

@@ -117,6 +117,8 @@ void main() {
         bleHistoryStore: store,
       );
       addTearDown(data.dispose);
+      var notifications = 0;
+      data.addListener(() => notifications++);
       final reading = BlePhReading(
         id: 'beef-1',
         deviceId: BlePhReading.deviceName,
@@ -124,7 +126,10 @@ void main() {
         receivedAt: DateTime.utc(2026, 12, 17),
       );
       expect(await data.recordBlePh(reading), isTrue);
+      final notificationsAfterSave = notifications;
+      expect(notificationsAfterSave, greaterThan(0));
       expect(await data.recordBlePh(reading), isFalse);
+      expect(notifications, notificationsAfterSave);
       expect(data.blePhReadings, hasLength(1));
       expect(data.confirmedPh, isEmpty);
       expect(data.inspections, isEmpty);

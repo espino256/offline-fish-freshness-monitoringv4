@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../core/app_palette.dart';
 import '../core/formatting.dart';
+import '../models/ble_ph_reading.dart';
 import '../models/telemetry.dart';
 import '../models/visual_inspection.dart';
 import '../services/firebase_service.dart';
@@ -884,12 +885,14 @@ class PhLineChart extends StatefulWidget {
   const PhLineChart({
     super.key,
     required this.readings,
+    this.bleReadings = const [],
     required this.start,
     required this.end,
     required this.format,
     this.height = 250,
   });
   final List<Telemetry> readings;
+  final List<BlePhReading> bleReadings;
   final DateTime start, end;
   final DateFormatStyle format;
   final double height;
@@ -898,49 +901,54 @@ class PhLineChart extends StatefulWidget {
   State<PhLineChart> createState() => _PhLineChartState();
 }
 
-class _ChartPoint {
-  const _ChartPoint(this.time, this.ph);
-  final DateTime time;
+class PhChartPoint {
+  const PhChartPoint(this.timestamp, this.ph);
+  final DateTime timestamp;
   final double ph;
+}
+
+List<PhChartPoint> buildPhChartPoints({
+  required Iterable<Telemetry> readings,
+  required Iterable<BlePhReading> bleReadings,
+  required DateTime start,
+  required DateTime end,
+}) {
+  final points = <PhChartPoint>[];
+  void add(DateTime timestamp, double ph) {
+    if (ph.isFinite &&
+        ph >= 0 &&
+        ph <= 14 &&
+        timestamp.millisecondsSinceEpoch > 0 &&
+        !timestamp.isBefore(start) &&
+        !timestamp.isAfter(end)) {
+      points.add(PhChartPoint(timestamp, ph));
+    }
+  }
+
+  for (final reading in readings) {
+    if (reading.hasValidSensorValues) add(reading.timestamp, reading.ph);
+  }
+  for (final reading in bleReadings) {
+    if (reading.id.isEmpty || reading.deviceId != BlePhReading.deviceName) {
+      continue;
+    }
+    add(reading.measuredAt ?? reading.receivedAt, reading.ph);
+  }
+  points.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+  return points;
 }
 
 class _PhLineChartState extends State<PhLineChart> {
   int? _selected;
 
-  List<_ChartPoint> _points() {
-    final sorted = [
-      for (final r in widget.readings)
-        if (!r.timestamp.isBefore(widget.start) &&
-            !r.timestamp.isAfter(widget.end))
-          r,
-    ]..sort((a, b) => a.timestamp.compareTo(b.timestamp));
-    const limit = 240;
-    if (sorted.length <= limit) {
-      return [for (final r in sorted) _ChartPoint(r.timestamp, r.ph)];
-    }
-    // Average into buckets so long ranges stay smooth and quick to draw.
-    final out = <_ChartPoint>[];
-    final size = sorted.length / limit;
-    for (var i = 0; i < limit; i++) {
-      final from = (i * size).floor();
-      final to = math.min(sorted.length, ((i + 1) * size).floor());
-      if (to <= from) continue;
-      final slice = sorted.sublist(from, to);
-      final ph = slice.fold<double>(0, (s, r) => s + r.ph) / slice.length;
-      final ms =
-          slice.fold<int>(
-            0,
-            (s, r) => s + r.timestamp.millisecondsSinceEpoch,
-          ) ~/
-          slice.length;
-      out.add(
-        _ChartPoint(DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true), ph),
-      );
-    }
-    return out;
-  }
+  List<PhChartPoint> _points() => buildPhChartPoints(
+    readings: widget.readings,
+    bleReadings: widget.bleReadings,
+    start: widget.start,
+    end: widget.end,
+  );
 
-  void _pick(double dx, double width, List<_ChartPoint> pts) {
+  void _pick(double dx, double width, List<PhChartPoint> pts) {
     if (pts.isEmpty) return;
     final span = widget.end.difference(widget.start).inMilliseconds;
     if (span <= 0) return;
@@ -949,7 +957,7 @@ class _PhLineChartState extends State<PhLineChart> {
     for (var i = 0; i < pts.length; i++) {
       final x =
           _PhChartPainter.left +
-          (pts[i].time.difference(widget.start).inMilliseconds / span) *
+          (pts[i].timestamp.difference(widget.start).inMilliseconds / span) *
               (width - _PhChartPainter.left - _PhChartPainter.right);
       final d = (x - dx).abs();
       if (d < bestDistance) {
@@ -988,7 +996,12 @@ class _PhLineChartState extends State<PhLineChart> {
             onHorizontalDragUpdate: (d) =>
                 _pick(d.localPosition.dx, c.maxWidth, pts),
             child: Semantics(
+              key: const ValueKey('ph-history-chart'),
               label: 'pH history chart with ${pts.length} points',
+              value: selected == null
+                  ? null
+                  : 'pH ${pts[selected].ph.toStringAsFixed(2)} at '
+                        '${formatDateTime(pts[selected].timestamp, widget.format)}',
               child: CustomPaint(
                 size: Size(c.maxWidth, widget.height),
                 painter: _PhChartPainter(
@@ -1019,7 +1032,7 @@ class _PhChartPainter extends CustomPainter {
   });
 
   static const left = 42.0, right = 14.0, top = 16.0, bottom = 30.0;
-  final List<_ChartPoint> points;
+  final List<PhChartPoint> points;
   final DateTime start, end;
   final AppPalette palette;
   final DateFormatStyle format;
@@ -1149,7 +1162,7 @@ class _PhChartPainter extends CustomPainter {
 
     // Curve.
     final offsets = [
-      for (final pt in points) Offset(xFor(pt.time), yFor(pt.ph)),
+      for (final pt in points) Offset(xFor(pt.timestamp), yFor(pt.ph)),
     ];
     final path = Path()..moveTo(offsets.first.dx, offsets.first.dy);
     for (var i = 0; i < offsets.length - 1; i++) {
@@ -1202,7 +1215,7 @@ class _PhChartPainter extends CustomPainter {
         selected == null
             ? 'Peak: ${fp.ph.toStringAsFixed(2)}'
             : 'pH ${fp.ph.toStringAsFixed(2)}',
-        formatClock(fp.time, format),
+        formatDateTime(fp.timestamp, format),
       ],
       bubbleBg,
       bubbleFg,

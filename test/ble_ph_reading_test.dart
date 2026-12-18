@@ -62,6 +62,7 @@ void main() {
       () {
         for (final bytes in [
           payload(status: 'invalid'),
+          payload(status: 'unavailable'),
           payload(deviceId: 'SPOOFED_ESP32'),
           utf8.encode('{bad json'),
           utf8.encode('[]'),

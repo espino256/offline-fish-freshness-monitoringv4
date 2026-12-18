@@ -43,6 +43,8 @@
   constexpr char BLE_DEVICE_NAME[]="AQUASENSE_ESP32";
   constexpr char BLE_SERVICE_UUID[]="8d53dc1d-1db7-4cd3-868b-8a527460aa84";
   constexpr char BLE_PH_CHARACTERISTIC_UUID[]="5a87b4ef-3bfa-4a1c-9a3d-3d6b2f3a7201";
+  // Write-only command channel for safe LED diagnostics and STATUS.
+  constexpr char BLE_COMMAND_CHARACTERISTIC_UUID[]="7f4a2c10-6b2d-4f3a-9c81-2e5b7a0d1f44";
 
   // Exact V2.1 NVS binary layout and key. Never erase all flash.
   struct CalibrationData { uint32_t version; float voltage7; float voltage4; };
@@ -85,6 +87,12 @@
   bool networkRequestInProgress=false;
   BLEServer* bleServer=nullptr;
   BLECharacteristic* blePhCharacteristic=nullptr;
+  BLECharacteristic* bleCommandCharacteristic=nullptr;
+  // Only non-publishing diagnostic commands are accepted over BLE.
+  // Cloud/publishing and calibration commands remain Serial-only.
+  portMUX_TYPE bleCommandMux = portMUX_INITIALIZER_UNLOCKED;
+  char pendingBleCommand[20] = {0};
+  bool bleCommandPending = false;
   bool bleClientConnected=false, bleWasEligible=false;
   uint32_t bleBootId=0, bleSequence=0, lastBleNotify=0;
   String idToken;
@@ -109,6 +117,32 @@
       if(bleServer) bleServer->startAdvertising();
     }
   };
+  class AquaSenseBleCommandCallbacks final : public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic* characteristic) override {
+      // Arduino-ESP32 BLECharacteristic::getValue() returns Arduino String
+      // on this core version (not std::string).
+      String value = characteristic->getValue();
+      value.trim();
+      if (value.length() == 0 || value.length() >= sizeof(pendingBleCommand)) return;
+      char command[20] = {0};
+      for (size_t i = 0; i < value.length(); ++i) {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+        command[i] = static_cast<char>(toupper(c));
+      }
+      // Intentionally restrict BLE writes to safe local diagnostics.
+      if (strcmp(command, "TESTLED") != 0 &&
+          strcmp(command, "TESTPH") != 0 &&
+          strcmp(command, "STATUS") != 0) {
+        return;
+      }
+      portENTER_CRITICAL(&bleCommandMux);
+      strncpy(pendingBleCommand, command, sizeof(pendingBleCommand) - 1);
+      pendingBleCommand[sizeof(pendingBleCommand) - 1] = '\0';
+      bleCommandPending = true;
+      portEXIT_CRITICAL(&bleCommandMux);
+    }
+  };
+
   void setBleUnavailable(const char* reason){
     bleWasEligible=false;
     if(!blePhCharacteristic) return;
@@ -131,6 +165,10 @@
       BLE_PH_CHARACTERISTIC_UUID,
       BLECharacteristic::PROPERTY_READ|BLECharacteristic::PROPERTY_NOTIFY);
     blePhCharacteristic->addDescriptor(new BLE2902());
+    bleCommandCharacteristic = service->createCharacteristic(
+      BLE_COMMAND_CHARACTERISTIC_UUID,
+      BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+    bleCommandCharacteristic->setCallbacks(new AquaSenseBleCommandCallbacks());
     setBleUnavailable("waiting_for_verified_stable_fish_reading");
     service->start();
     BLEAdvertising* advertising=BLEDevice::getAdvertising();
@@ -404,8 +442,8 @@
     for(int i=TRIM_COUNT;i<SAMPLE_COUNT-TRIM_COUNT;i++){ sumMV+=mv[i]; sumADC+=raw[i]; }
     const int retained=SAMPLE_COUNT-2*TRIM_COUNT;
     float latest=sumMV/retained, adc=sumADC/retained;
-    float batchRaw=mv[SAMPLE_COUNT-1]-mv[0];
-    float batchNoise=mv[SAMPLE_COUNT-TRIM_COUNT-1]-mv[TRIM_COUNT];
+    float batchRaw=static_cast<float>(raw[SAMPLE_COUNT-1]-raw[0]);
+    float batchNoise=static_cast<float>(mv[SAMPLE_COUNT-TRIM_COUNT-1]-mv[TRIM_COUNT]);
     if(!allRawValid || !isfinite(latest) || latest<MIN_VOLTAGE || latest>MAX_VOLTAGE){
       resetWindow(); Serial.printf("INVALID ADC/voltage: %.2f mV | ADC %.1f\n",latest,adc); return;
     }
@@ -872,7 +910,8 @@
     Serial.println("TESTWATER, TESTBUFFER4, TESTBUFFER7: diagnostic cloud snapshots only. STOP before changing liquids.");
     Serial.println("LEDs are active-HIGH (HIGH=ON): green <6.50; yellow 6.50 to <7.20; red >=7.20.");
     Serial.println("Only pH 4-7 is supported by this calibration; extrapolated, invalid, unverified, or unstable readings stay INCONCLUSIVE.");
-    Serial.println("TESTLED runs a local physical LED sequence only; it creates no measurements or database writes.");
+    Serial.println("TESTLED runs a local physical LED sequence only; TESTPH is a simulated label demo.");
+    Serial.println("BLE command characteristic accepts TESTLED, TESTPH, STATUS only; no calibration/cloud commands over BLE.");
     Serial.println("RESET erases calibration; do not use for normal startup.");
   }
   void handleCommand(String cmd){
@@ -930,6 +969,23 @@
     else if(cmd=="HELP") showHelp();
     else if(cmd.length()) Serial.println("Unknown command. Type HELP.");
   }
+  void serviceBleCommand(){
+    char command[sizeof(pendingBleCommand)] = {0};
+    bool pending = false;
+    portENTER_CRITICAL(&bleCommandMux);
+    if (bleCommandPending) {
+      strncpy(command, pendingBleCommand, sizeof(command) - 1);
+      pendingBleCommand[0] = '\0';
+      bleCommandPending = false;
+      pending = true;
+    }
+    portEXIT_CRITICAL(&bleCommandMux);
+    if (pending) {
+      Serial.printf("BLE diagnostic command received: %s\\n", command);
+      handleCommand(String(command));
+    }
+  }
+
   void serviceSerial(){
     while(Serial.available()){
       char c=(char)Serial.read();
@@ -960,11 +1016,11 @@
     if(configOK) startWiFi(); else Serial.println("CONFIG ERROR: check local secrets.h. Local calibration still available.");
   }
   void loop(){
-    serviceSerial(); serviceNetwork();
+    serviceSerial(); serviceBleCommand(); serviceNetwork();
     updateSensor(); freshnessStatus=classifyFreshness(currentPH); setLEDs(freshnessStatus); printReading();
     notifyBleReading();
     reportPublishingState();
-    serviceSerial(); // process STOP or NEW before sending any newly queued write
+    serviceSerial(); serviceBleCommand(); // process STOP/diagnostics before cloud writes
     if(saveRequested){
       saveRequested=false;
       if(!writeMeasurement(true)) Serial.println("SAVE not confirmed. Do not blindly retry; inspect history first.");
