@@ -48,28 +48,25 @@ void main() {
     ]);
   });
 
-  test(
-    'history CSV labels legacy inconclusive separately and retains confidence',
-    () {
-      final row = HistoryRow(
-        kind: HistoryKind.legacy,
-        id: 'legacy-1',
-        time: DateTime.utc(2026),
-        fishId: 'fish-1',
-        part: 'Gills',
-        ph: null,
-        result: VisualFreshness.inconclusive,
-        modelDevice: 'HSV analysis',
-        local: false,
-        entry: _entry('legacy-1', VisualFreshness.inconclusive),
-        confidence: .73,
-      );
-      final csv = historyRowsCsv([row]);
-      expect(csv, contains('Unable to classify'));
-      expect(csv, contains('73.0'));
-      expect(csv, isNot(contains('Inconclusive')));
-    },
-  );
+  test('history CSV labels inconclusive separately and retains confidence', () {
+    final row = HistoryRow(
+      kind: HistoryKind.ai,
+      id: 'inspection-1',
+      time: DateTime.utc(2026),
+      fishId: 'fish-1',
+      part: 'Gills',
+      ph: null,
+      result: VisualFreshness.inconclusive,
+      modelDevice: 'Experimental TFLite',
+      local: false,
+      entry: _entry('inspection-1', VisualFreshness.inconclusive),
+      confidence: .73,
+    );
+    final csv = historyRowsCsv([row]);
+    expect(csv, contains('Unable to classify'));
+    expect(csv, contains('73.0'));
+    expect(csv, isNot(contains('Inconclusive')));
+  });
 
   test('report CSV does not expose legacy labels as official classes', () {
     final csv = const ReportService().toCsv(

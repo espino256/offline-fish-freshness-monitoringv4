@@ -145,8 +145,7 @@ enum HistoryKind {
     'Confirmed pH',
     Icons.assignment_turned_in_outlined,
   ),
-  ai('AI Inspection History', 'AI Inspection', Icons.image_outlined),
-  legacy('Legacy Image Analysis', 'Legacy Analysis', Icons.layers_outlined);
+  ai('AI Inspection History', 'AI Inspection', Icons.image_outlined);
 
   const HistoryKind(this.tab, this.chip, this.icon);
   final String tab, chip;
@@ -230,21 +229,20 @@ List<HistoryRow> buildHistoryRows(WorkspaceData data) {
         local: m.local,
       ),
     for (final InspectionEntry e in data.inspections)
-      HistoryRow(
-        kind: e.origin == InspectionOrigin.ai
-            ? HistoryKind.ai
-            : HistoryKind.legacy,
-        id: e.id,
-        time: e.timestamp,
-        fishId: e.fishLabel,
-        part: e.partLabel,
-        ph: e.ph,
-        result: e.result,
-        modelDevice: e.model,
-        local: e.local,
-        entry: e,
-        confidence: e.confidence,
-      ),
+      if (e.origin == InspectionOrigin.ai)
+        HistoryRow(
+          kind: HistoryKind.ai,
+          id: e.id,
+          time: e.timestamp,
+          fishId: e.fishLabel,
+          part: e.partLabel,
+          ph: e.ph,
+          result: e.result,
+          modelDevice: e.model,
+          local: e.local,
+          entry: e,
+          confidence: e.confidence,
+        ),
   ];
   return rows;
 }
@@ -1198,7 +1196,6 @@ class _HistoryScreenState extends State<HistoryScreen> {
             summary(HistoryKind.ble, 'Local Bluetooth pH Readings'),
             summary(HistoryKind.confirmed, 'Confirmed pH Measurements'),
             summary(HistoryKind.ai, 'AI Image Inspections'),
-            summary(HistoryKind.legacy, 'Legacy Image Analysis'),
           ],
         );
 
@@ -1212,7 +1209,6 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 (HistoryKind.ble, 'Bluetooth pH Readings'),
                 (HistoryKind.confirmed, 'Confirmed pH Measurements'),
                 (HistoryKind.ai, 'AI Inspection History'),
-                (HistoryKind.legacy, 'Legacy Image Analysis'),
               ])
                 Padding(
                   padding: const EdgeInsets.only(right: 8),
@@ -1735,7 +1731,6 @@ class _SourceChip extends StatelessWidget {
       HistoryKind.ble => const Color(0xFF008C95),
       HistoryKind.confirmed => const Color(0xFF8E5CD9),
       HistoryKind.ai => const Color(0xFF2F80ED),
-      HistoryKind.legacy => p.inconclusive,
     };
     return StatusChip(
       label: row.kind.chip,

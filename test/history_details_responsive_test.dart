@@ -1,4 +1,5 @@
 import 'package:aqua_sense/core/app_theme.dart';
+import 'package:aqua_sense/models/fish_sample.dart';
 import 'package:aqua_sense/models/telemetry.dart';
 import 'package:aqua_sense/models/visual_inspection_history.dart';
 import 'package:aqua_sense/screens/history_screen.dart';
@@ -45,6 +46,15 @@ void main() {
                   'AQUASENSE_AI_V1\n{"experimentalPrediction":"Fresh","topClass":"Fresh","modelScore":0.8,"officialClassificationEnabled":false,"independentValidationCompleted":false,"classProbabilities":[0.8,0.15,0.05]}\n---\n',
             }),
           ]),
+          analyses: Stream.value([
+            VisualAnalysisRecord(
+              id: 'legacy-ui-fixture',
+              sampleId: 'OLD-FIXTURE',
+              meanHue: 12,
+              classification: 'Fresh',
+              timestamp: DateTime.utc(2026, 11, 29),
+            ),
+          ]),
         );
         await tester.pumpWidget(
           MaterialApp(
@@ -59,7 +69,10 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(data.inspections, hasLength(1));
+        expect(data.inspections, hasLength(2));
+        expect(find.text('AI Image Inspections'), findsOneWidget);
+        expect(find.text('Legacy Image Analysis'), findsNothing);
+        expect(find.text('Legacy Analysis'), findsNothing);
         final record = find.text('UI-FIXTURE · Gills');
         await tester.scrollUntilVisible(
           record,

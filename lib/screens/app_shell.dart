@@ -1077,52 +1077,9 @@ class _TopBar extends StatelessWidget {
     final online =
         !paused &&
         (sensorState == null ? !stale : sensorState == SensorState.online);
-    final statusColor = paused
-        ? const Color(0xFFB8C7CC)
-        : online
-        ? const Color(0xFF3DDC84)
-        : const Color(0xFFFFB84D);
-    final statusText = paused
-        ? 'Live paused'
-        : online
-        ? 'ESP32 Online'
-        : 'ESP32 ${sensorState?.label ?? (latest == null ? 'NO DATA' : 'STALE')}';
     final updated = latest == null
         ? 'No data yet'
         : formatDateTime(latest!.timestamp, style);
-
-    final statusPill = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0B3B32).withValues(alpha: online ? 0.85 : 0.0),
-        border: Border.all(color: statusColor.withValues(alpha: 0.7)),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 9,
-            height: 9,
-            decoration: BoxDecoration(
-              color: statusColor,
-              shape: BoxShape.circle,
-            ),
-          ),
-          if (!compact) ...[
-            const SizedBox(width: 8),
-            Text(
-              statusText,
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w700,
-                fontSize: 13,
-              ),
-            ),
-          ],
-        ],
-      ),
-    );
 
     final avatar = CircleAvatar(
       radius: 20,
@@ -1176,13 +1133,13 @@ class _TopBar extends StatelessWidget {
         ),
         if (!guest)
           const PopupMenuItem(
-          value: 'signout',
-          child: ListTile(
-            leading: Icon(Icons.logout_rounded),
-            title: Text('Sign out'),
-            dense: true,
+            value: 'signout',
+            child: ListTile(
+              leading: Icon(Icons.logout_rounded),
+              title: Text('Sign out'),
+              dense: true,
+            ),
           ),
-        ),
       ],
       child: Padding(
         padding: const EdgeInsets.all(2),
@@ -1300,8 +1257,6 @@ class _TopBar extends StatelessWidget {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      statusPill,
-                      const SizedBox(width: 14),
                       infoText,
                       const SizedBox(width: 8),
                       _roundButton(
@@ -1342,7 +1297,7 @@ class _TopBar extends StatelessWidget {
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  '$statusText Â· $updated',
+                  'Last update: $updated',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
